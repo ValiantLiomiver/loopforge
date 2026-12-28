@@ -11,7 +11,7 @@ use loopforge::{
     project::SESSION_FILE,
     session::Session,
     timeline::{SlotType, TrackId},
-    transport::Tick,
+    transport::{LoopWindow, Tick, TimeSignature},
 };
 use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 
@@ -19,6 +19,11 @@ enum FileAction {
     Open,
     Recover,
     Save,
+}
+
+struct LoopEditor {
+    original: LoopWindow,
+    draft: LoopWindow,
 }
 
 pub struct Window {
@@ -34,6 +39,7 @@ pub struct Window {
     slot_bars: u32,
     slot_kind: SlotType,
     editor: arrangement::Editor,
+    loop_editor: Option<LoopEditor>,
 }
 
 impl Window {
@@ -65,6 +71,7 @@ impl Window {
             slot_bars: 1,
             slot_kind: SlotType::RecordingTarget,
             editor: arrangement::Editor::new(ctx.clone()),
+            loop_editor: None,
         }
     }
 
@@ -88,7 +95,26 @@ impl Window {
                     .err()
                     .map(|error| (error.to_string(), true));
             }
-            self.record_button(ui, audio);
+            let armed = self.session.scheduled_recording;
+            let record = RichText::new(if armed { "Record armed" } else { "Record" });
+            let record = if armed { record.color(ORANGE) } else { record };
+            if ui.add_enabled(
+                self.session.status().state == "stopped" && matches!(audio.activity, Activity::Idle),
+                egui::Button::new(record).selected(armed),
+            )
+                .on_hover_text("Arm scheduled recording. Press Play to capture targets on armed tracks.")
+                .on_disabled_hover_text("Stop the transport or the current take before changing recording mode.")
+                .clicked()
+            {
+                self.notice = match self.session.configure_scheduler(!armed) {
+                    Ok(()) if !armed => Some((
+                        "Scheduled recording armed. Save the project, arm the target track, then press Play.".into(),
+                        false,
+                    )),
+                    Ok(()) => None,
+                    Err(error) => Some((error.to_string(), true)),
+                };
+            }
             ui.separator();
 
             let mut bpm = self.session.project.bpm;
@@ -125,7 +151,7 @@ impl Window {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (label, color) = match audio.activity {
                     Activity::Idle => ("Audio idle", Color32::LIGHT_GRAY),
-                    Activity::Recording { .. } => ("Recording", ORANGE),
+                    Activity::Recording { .. } => ("Recording take", ORANGE),
                     Activity::Playing { .. } => ("Playing take", CYAN),
                     Activity::Timeline
                         if audio
@@ -145,7 +171,12 @@ impl Window {
                     }
                     Activity::Timeline => ("Scheduled audio", CYAN),
                 };
-                ui.label(RichText::new(label).small().color(color));
+                let label = ui.label(RichText::new(label).small().color(color));
+                if let Some(timeline) = &audio.timeline
+                    && timeline.phase != TimelinePhase::Stopped
+                {
+                    label.on_hover_text(format!("{} Hz", timeline.sample_rate));
+                }
             });
         });
     }
@@ -197,6 +228,7 @@ impl Window {
         self.track = self.session.project.tracks.first().map(|track| track.id);
         self.slot_start = 1;
         self.slot_bars = 1;
+        self.loop_editor = None;
         self.editor.reset();
     }
 
@@ -295,6 +327,40 @@ impl Window {
         });
     }
 
+    fn loop_bar(&mut self, ui: &mut egui::Ui) {
+        let current = self.session.project.loop_window();
+        if self
+            .loop_editor
+            .as_ref()
+            .is_none_or(|editor| editor.original != current)
+        {
+            self.loop_editor = Some(LoopEditor {
+                original: current,
+                draft: current,
+            });
+        }
+        let editor = self.loop_editor.as_mut().expect("loop editor initialized");
+        let signature = self.session.project.time_signature;
+        let end = self.session.project.end();
+        ui.horizontal_wrapped(|ui| {
+            loop_position(ui, "Loop start", &mut editor.draft.start, signature, end);
+            loop_position(ui, "Loop end", &mut editor.draft.end, signature, end)
+                .on_hover_text("Exclusive end. For example, 5 loops up to the start of bar 5.");
+            if ui
+                .add_enabled(
+                    editor.draft != current || !self.session.project.timeline.looping,
+                    egui::Button::new("Set loop"),
+                )
+                .clicked()
+            {
+                self.notice = match self.session.configure_loop(Some(editor.draft), Some(true)) {
+                    Ok(()) => None,
+                    Err(error) => Some((error.to_string(), true)),
+                };
+            }
+        });
+    }
+
     fn confirm_file_action(&mut self, ui: &mut egui::Ui) {
         let Some((action, directory)) = self.pending.as_ref() else {
             return;
@@ -384,26 +450,7 @@ impl eframe::App for Window {
             self.project_bar(ui);
             self.slot_bar(ui);
             self.arrangement_toolbar(ui);
-            ui.horizontal(|ui| {
-                let mut enabled = self.session.scheduled_recording;
-                ui.add_enabled_ui(self.session.status().state == "stopped", |ui| {
-                    if ui
-                        .checkbox(&mut enabled, "Schedule recording")
-                        .on_hover_text(
-                            "Record targets on armed tracks when the transport reaches them",
-                        )
-                        .changed()
-                        && let Err(error) = self.session.configure_scheduler(enabled)
-                    {
-                        self.notice = Some((error.to_string(), true));
-                    }
-                });
-                if let Some(timeline) = &audio.timeline
-                    && timeline.phase != TimelinePhase::Stopped
-                {
-                    ui.monospace(format!("{} Hz", timeline.sample_rate));
-                }
-            });
+            self.loop_bar(ui);
             self.audio_panel(ui, &audio);
             if let Some(error) = &self.session.last_take_error {
                 ui.colored_label(ORANGE, error);
@@ -415,5 +462,151 @@ impl eframe::App for Window {
             self.arrangement(ui);
             self.confirm_file_action(ui);
         });
+    }
+}
+
+fn loop_position(
+    ui: &mut egui::Ui,
+    label: &str,
+    tick: &mut Tick,
+    signature: TimeSignature,
+    end: Tick,
+) -> egui::Response {
+    ui.label(label);
+    ui.add(
+        egui::DragValue::new(&mut tick.0)
+            .range(0..=end.0)
+            .speed(signature.beat_ticks() as f32)
+            .update_while_editing(false)
+            .custom_formatter(move |value, _| {
+                let tick = Tick(value as u64);
+                let (bar, beat) = signature.bar_beat(tick);
+                format!("{bar}.{beat}.{:03}", tick.0 % signature.beat_ticks())
+            })
+            .custom_parser(move |value| {
+                parse_loop_position(signature, value).map(|tick| tick.0 as f64)
+            }),
+    )
+    .on_hover_text("Bar.beat.tick. Enter a bar number to select its first beat.")
+}
+
+fn parse_loop_position(signature: TimeSignature, value: &str) -> Option<Tick> {
+    let mut parts = value.trim().split('.');
+    let bar = parts.next()?.parse::<u64>().ok()?.checked_sub(1)?;
+    let beat = parts
+        .next()
+        .map(|value| value.parse::<u64>().ok()?.checked_sub(1))
+        .unwrap_or(Some(0))?;
+    let tick = parts
+        .next()
+        .map(|value| value.parse::<u64>().ok())
+        .unwrap_or(Some(0))?;
+    if parts.next().is_some()
+        || beat >= u64::from(signature.beats_per_bar)
+        || tick >= signature.beat_ticks()
+    {
+        return None;
+    }
+    let start = bar
+        .checked_mul(signature.bar_ticks())?
+        .checked_add(beat * signature.beat_ticks())?
+        .checked_add(tick)?;
+    Some(Tick(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+
+    #[test]
+    fn loop_editor_accepts_bars_beats_and_exact_ticks() {
+        let meter = TimeSignature::default();
+        assert_eq!(parse_loop_position(meter, "3"), Some(Tick(7680)));
+        assert_eq!(parse_loop_position(meter, "2.3.120"), Some(Tick(5880)));
+        for invalid in ["0", "2.0", "1.5", "1.2.960", "2.1.0.4"] {
+            assert_eq!(parse_loop_position(meter, invalid), None);
+        }
+    }
+
+    #[test]
+    fn transport_record_arms_slots_and_play_uses_the_scheduled_path() {
+        let ctx = egui::Context::default();
+        let mut window = Window::new(&ctx, None, brand::logo().unwrap());
+        window.session.project.tracks[0].armed = true;
+        window
+            .session
+            .add_slot(TrackId(1), Tick(0), Tick(3840), SlotType::RecordingTarget)
+            .unwrap();
+
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events| {
+            time += 0.02;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920.0, 480.0))),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let audio = window.session.audio.status();
+                    window.transport_bar(ui, &audio);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let mut click = |window: &mut Window, label| {
+            let output = frame(window, Vec::new());
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("transport button is visible");
+            for pressed in [true, false] {
+                frame(
+                    window,
+                    vec![
+                        Event::PointerMoved(position),
+                        Event::PointerButton {
+                            pos: position,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        click(&mut window, "Record");
+        assert!(window.session.scheduled_recording);
+        assert!(matches!(
+            window.session.audio.status().activity,
+            Activity::Idle
+        ));
+        assert!(window.session.project.clips.is_empty());
+
+        click(&mut window, "Play");
+        assert!(window.notice.as_ref().is_some_and(|(message, error)| {
+            *error && message.contains("before starting scheduled audio")
+        }));
+        assert_eq!(window.session.status().state, "stopped");
+
+        click(&mut window, "Record armed");
+        assert!(!window.session.scheduled_recording);
+        click(&mut window, "Play");
+        assert_eq!(window.session.status().state, "playing");
+        assert!(matches!(
+            window.session.audio.status().activity,
+            Activity::Idle
+        ));
     }
 }

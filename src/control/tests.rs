@@ -179,6 +179,21 @@ fn http_and_stdio_bridge_control_the_same_session() {
             "project_open",
             json!({"folder":"Test.loopforge","discard_unsaved":true}),
         ),
+        call(
+            50,
+            "loop_configure",
+            json!({"start_tick":960,"end_tick":3840,"enabled":true}),
+        ),
+        call(
+            51,
+            "loop_configure",
+            json!({"start_tick":7200,"end_tick":960}),
+        ),
+        call(52, "transport", json!({"action":"play"})),
+        call(53, "transport", json!({"action":"stop"})),
+        call(54, "project_save", json!({"folder":"Test.loopforge"})),
+        call(55, "project_open", json!({"folder":"Test.loopforge"})),
+        call(56, "loop_configure", json!({})),
     ];
     let mut input = String::new();
     for message in messages {
@@ -196,10 +211,10 @@ fn http_and_stdio_bridge_control_the_same_session() {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(results.len(), 49);
+    assert_eq!(results.len(), 56);
     let result = |id: usize| &results[id - 1]["result"];
     assert_eq!(result(1)["protocolVersion"], VERSION);
-    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 25);
     assert_eq!(result(8)["structuredContent"]["state"], "playing");
     assert_eq!(result(9)["structuredContent"]["state"], "paused");
     assert_eq!(result(10)["structuredContent"]["bar"], 2);
@@ -264,6 +279,12 @@ fn http_and_stdio_bridge_control_the_same_session() {
     assert_eq!(
         result(48)["structuredContent"]["previous"]["state"],
         "valid"
+    );
+    assert_eq!(result(51)["isError"], true);
+    assert_eq!(result(52)["structuredContent"]["tick"], 960);
+    assert_eq!(
+        result(56)["structuredContent"],
+        json!({"start_tick":960,"end_tick":3840,"enabled":true})
     );
     assert_eq!(session.project.master_gain_db, -9.0);
     assert_eq!(session.project.metadata.name, "MCP take");

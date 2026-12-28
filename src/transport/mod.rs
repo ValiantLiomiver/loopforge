@@ -9,6 +9,18 @@ const SECONDS_PER_MINUTE: u128 = 60;
 pub struct Tick(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopWindow {
+    pub start: Tick,
+    pub end: Tick,
+}
+
+impl LoopWindow {
+    pub(crate) fn frames(self, clock: SampleClock) -> std::ops::Range<u64> {
+        clock.frame_at(self.start)..clock.frame_at(self.end)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeSignature {
     pub beats_per_bar: u8,
     pub beat_unit: u8,
@@ -93,8 +105,13 @@ impl Transport {
         self.frame
     }
 
-    pub fn play(&mut self, clock: SampleClock, end: Tick) {
-        if self.frame >= clock.frame_at(end) {
+    pub fn play(&mut self, clock: SampleClock, end: Tick, looping: Option<LoopWindow>) {
+        if let Some(window) = looping {
+            let range = window.frames(clock);
+            if !range.contains(&self.frame) {
+                self.frame = range.start;
+            }
+        } else if self.frame >= clock.frame_at(end) {
             self.frame = 0;
         }
         self.state = PlayState::Playing;
@@ -114,15 +131,30 @@ impl Transport {
         self.frame = clock.frame_at(tick.min(end));
     }
 
-    /// Supply frames from the clock owner. The loop covers the entire arrangement.
-    pub fn advance(&mut self, frames: u64, clock: SampleClock, end: Tick, looping: bool) {
+    /// Advance through the half-open loop region or to the end of the arrangement.
+    pub fn advance(
+        &mut self,
+        frames: u64,
+        clock: SampleClock,
+        end: Tick,
+        looping: Option<LoopWindow>,
+    ) {
         if self.state != PlayState::Playing {
             return;
         }
         let end = clock.frame_at(end);
         let next = u128::from(self.frame) + u128::from(frames);
-        if looping && end > 0 {
-            self.frame = (next % u128::from(end)) as u64;
+        if let Some(range) = looping
+            .map(|window| window.frames(clock))
+            .filter(|range| !range.is_empty())
+        {
+            let relative = if range.contains(&self.frame) {
+                self.frame - range.start
+            } else {
+                0
+            };
+            let next = u128::from(relative) + u128::from(frames);
+            self.frame = range.start + (next % u128::from(range.end - range.start)) as u64;
         } else if next >= u128::from(end) {
             self.frame = end;
             self.state = PlayState::Stopped;
@@ -178,21 +210,45 @@ mod tests {
         let end = Tick(3_840);
         let length = clock.frame_at(end);
         let mut transport = Transport::default();
-        transport.play(clock, end);
-        transport.advance(length * 2 + 11, clock, end, true);
+        transport.play(clock, end, None);
+        let looping = Some(LoopWindow {
+            start: Tick(0),
+            end,
+        });
+        transport.advance(length * 2 + 11, clock, end, looping);
         transport.pause();
-        transport.advance(100, clock, end, true);
+        transport.advance(100, clock, end, looping);
         assert_eq!(transport.frame(), 11);
-        transport.play(clock, end);
-        transport.advance(length, clock, end, false);
+        transport.play(clock, end, None);
+        transport.advance(length, clock, end, None);
         assert_eq!(transport.state(), PlayState::Stopped);
         assert_eq!(transport.frame(), length);
-        transport.play(clock, end);
+        transport.play(clock, end, None);
         assert_eq!(transport.frame(), 0);
         transport.seek(clock, Tick(960), end);
         assert_eq!(transport.frame(), 24_000);
         transport.stop();
         assert_eq!(transport.frame(), 0);
+    }
+
+    #[test]
+    fn starts_at_custom_loop_in_and_wraps_at_the_exclusive_end() {
+        let clock = SampleClock::new(120, 48_000).unwrap();
+        let window = LoopWindow {
+            start: Tick(960),
+            end: Tick(2880),
+        };
+        let end = Tick(3840);
+        let mut transport = Transport::default();
+        transport.play(clock, end, Some(window));
+        assert_eq!(transport.frame(), 24_000);
+        transport.advance(48_000 * 3 - 1, clock, end, Some(window));
+        assert_eq!(transport.frame(), 71_999);
+        transport.advance(1, clock, end, Some(window));
+        assert_eq!(transport.frame(), 24_000);
+        transport.seek(clock, Tick(1920), end);
+        transport.play(clock, end, Some(window));
+        assert_eq!(transport.frame(), 48_000);
     }
 
     #[test]

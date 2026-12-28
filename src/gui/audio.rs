@@ -16,9 +16,12 @@ pub(super) struct Controls {
 }
 
 impl Window {
-    pub(super) fn record_button(&mut self, ui: &mut egui::Ui, status: &AudioStatus) {
+    fn manual_record_button(&mut self, ui: &mut egui::Ui, status: &AudioStatus) {
         if matches!(status.activity, Activity::Recording { .. }) {
-            if ui.button(RichText::new("Stop rec").color(ORANGE)).clicked() {
+            if ui
+                .button(RichText::new("Stop recording take").color(ORANGE))
+                .clicked()
+            {
                 match self.session.finish_recording() {
                     Ok(id) => {
                         self.audio.clip = Some(id);
@@ -33,9 +36,9 @@ impl Window {
         } else if ui
             .add_enabled(
                 self.track.is_some() && matches!(status.activity, Activity::Idle),
-                egui::Button::new("Record"),
+                egui::Button::new("Record take"),
             )
-            .on_hover_text("Record a WAV to the selected track")
+            .on_hover_text("Record a WAV independently of the timeline slots")
             .clicked()
             && let Some(track) = self.track
         {
@@ -166,6 +169,8 @@ impl Window {
                 .on_hover_text("Output peak before clipping");
             });
             ui.horizontal(|ui| {
+                self.manual_record_button(ui, status);
+                ui.separator();
                 let clips = &self.session.project.clips;
                 if self
                     .audio

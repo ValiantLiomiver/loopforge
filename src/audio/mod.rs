@@ -158,7 +158,17 @@ impl Engine {
     }
 }
 
-type MediaEvents = Arc<Mutex<Vec<std::result::Result<CompletedTake, String>>>>;
+pub(crate) enum ArmChange {
+    Applied,
+    NeedsInput,
+}
+
+pub(crate) enum TimelineEvent {
+    Disarmed(TrackId),
+    TakeSaved(std::result::Result<CompletedTake, String>),
+}
+
+type MediaEvents = Arc<Mutex<Vec<TimelineEvent>>>;
 
 pub struct Audio {
     jobs: Option<SyncSender<Job>>,
@@ -290,6 +300,29 @@ impl Audio {
         })
     }
 
+    pub(crate) fn set_timeline_track_arm(&self, track: TrackId, armed: bool) -> Result<ArmChange> {
+        let events = self.media_events.clone();
+        self.request(move |engine| {
+            if let Active::Timeline(arrangement) = &mut engine.active {
+                if matches!(
+                    arrangement.set_track_arm(track, armed),
+                    ArmChange::NeedsInput
+                ) {
+                    return Ok(ArmChange::NeedsInput);
+                }
+                if let Some(timeline) = engine.status.lock().unwrap().timeline.as_mut() {
+                    arrangement.update_status(timeline);
+                }
+            }
+            // An explicit arm/disarm takes precedence over older, unconsumed disarm events.
+            events
+                .lock()
+                .unwrap()
+                .retain(|event| !matches!(event, TimelineEvent::Disarmed(id) if *id == track));
+            Ok(ArmChange::Applied)
+        })
+    }
+
     pub(crate) fn stop_timeline(&self) -> Result<()> {
         self.request(|engine| {
             if matches!(engine.active, Active::Timeline(_)) {
@@ -301,7 +334,7 @@ impl Audio {
         })
     }
 
-    pub(crate) fn take_events(&self) -> Vec<std::result::Result<CompletedTake, String>> {
+    pub(crate) fn take_events(&self) -> Vec<TimelineEvent> {
         std::mem::take(&mut *self.media_events.lock().unwrap())
     }
 
@@ -415,5 +448,56 @@ impl Audio {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{session::Session, timeline::SlotType};
+
+    #[test]
+    fn completing_a_take_disarms_the_track_without_overwriting_a_later_rearm() {
+        let mut session = Session::default();
+        let track = TrackId(1);
+        let source = session
+            .add_slot(track, Tick(0), Tick(960), SlotType::RecordingTarget)
+            .unwrap();
+        let replay = session
+            .add_slot(track, Tick(960), Tick(960), SlotType::PlaybackSlot)
+            .unwrap();
+        session.set_track_arm(track, true).unwrap();
+        session
+            .audio
+            .media_events
+            .lock()
+            .unwrap()
+            .push(TimelineEvent::Disarmed(track));
+        session.sync_timeline();
+        assert!(!session.project.tracks[0].armed);
+
+        session.set_track_arm(track, true).unwrap();
+        let clip = AudioClip {
+            id: ClipId(1),
+            track_id: Some(track),
+            name: "Take 1".into(),
+            path: "media/take.wav".into(),
+        };
+        session
+            .audio
+            .media_events
+            .lock()
+            .unwrap()
+            .push(TimelineEvent::TakeSaved(Ok(CompletedTake {
+                slot: source,
+                duration: Tick(960),
+                clip,
+            })));
+        session.sync_timeline();
+        assert!(session.project.tracks[0].armed);
+        assert_eq!(
+            session.project.slot(replay).unwrap().clip_id,
+            Some(ClipId(1))
+        );
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    AudioSettings, MediaEvents, Result,
+    ArmChange, AudioSettings, MediaEvents, Result, TimelineEvent,
     device::{Direction, INIT_TIMEOUT, pcm},
     dsp::{Master, OutputStage, Stereo, StreamFault, Watchdog},
     playback,
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     project::{self, Project},
-    timeline::{AudioClip, ClipId, SlotId, SlotType},
+    timeline::{AudioClip, ClipId, SlotId, SlotType, TrackId},
     transport::Tick,
 };
 use cpal::{
@@ -77,6 +77,7 @@ struct MediaWriter {
     send: Option<SyncSender<(AudioClip, Take)>>,
     thread: Option<JoinHandle<()>>,
     failed: Arc<AtomicBool>,
+    events: MediaEvents,
     next_id: u64,
     nonce: u128,
 }
@@ -90,6 +91,7 @@ impl MediaWriter {
         let (send, receive) = mpsc::sync_channel::<(AudioClip, Take)>(capacity);
         let failed = Arc::new(AtomicBool::new(false));
         let writer_failed = failed.clone();
+        let writer_events = events.clone();
         let thread = std::thread::spawn(move || {
             for (clip, take) in receive {
                 let result = (|| {
@@ -105,13 +107,17 @@ impl MediaWriter {
                     writer_failed.store(true, Ordering::Release);
                     error.to_string()
                 });
-                events.lock().unwrap().push(result);
+                writer_events
+                    .lock()
+                    .unwrap()
+                    .push(TimelineEvent::TakeSaved(result));
             }
         });
         Self {
             send: Some(send),
             thread: Some(thread),
             failed,
+            events,
             next_id: max_id,
             nonce,
         }
@@ -198,7 +204,12 @@ impl Arrangement {
             .tracks
             .iter()
             .flat_map(|track| &track.slots)
-            .filter(|slot| slot.kind == SlotType::PlaybackSlot)
+            .filter(|slot| {
+                matches!(
+                    slot.kind,
+                    SlotType::PlaybackSlot | SlotType::RecordingTarget
+                )
+            })
             .filter_map(|slot| slot.clip_id)
         {
             if let std::collections::hash_map::Entry::Vacant(entry) = clips.entry(id) {
@@ -320,6 +331,14 @@ impl Arrangement {
         self.signals.enabled.store(!pause, Ordering::Release);
     }
 
+    pub fn set_track_arm(&mut self, track: TrackId, armed: bool) -> ArmChange {
+        if armed && self.input.is_none() && self.scheduler.has_target(track) {
+            return ArmChange::NeedsInput;
+        }
+        self.scheduler.set_track_arm(track, armed);
+        ArmChange::Applied
+    }
+
     pub fn status(&self) -> TimelineStatus {
         let mut status = TimelineStatus {
             phase: self.phase,
@@ -423,6 +442,13 @@ impl Arrangement {
             }
             if let Some(writer) = &mut self.writer {
                 let mut on_time = true;
+                if !self.completed.is_empty() {
+                    writer.events.lock().unwrap().extend(
+                        self.completed
+                            .iter()
+                            .map(|take| TimelineEvent::Disarmed(take.track)),
+                    );
+                }
                 for take in self.completed.drain(..) {
                     on_time &= writer.queue(take)?;
                 }
@@ -568,7 +594,6 @@ fn build_output<T: SizedSample + FromSample<f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::timeline::TrackId;
     use std::{fs, sync::Mutex};
 
     #[test]
@@ -638,7 +663,9 @@ mod tests {
             .unwrap();
         drop(writer);
         let mut events = events.lock().unwrap();
-        let event = events.pop().unwrap().unwrap();
+        let TimelineEvent::TakeSaved(Ok(event)) = events.pop().unwrap() else {
+            panic!("expected a saved take");
+        };
         assert_eq!(event.clip.id, ClipId(8));
         assert_eq!(event.slot, SlotId(2));
         let path = directory.join(event.clip.path);

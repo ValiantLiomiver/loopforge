@@ -263,6 +263,7 @@ impl Window {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.set_min_height(visible_height);
                 ui.horizontal_top(|ui| {
+                    let mut arm_change = None;
                     ui.vertical(|ui| {
                         ui.set_width(TRACK_PANEL);
                         ui.allocate_ui(vec2(TRACK_PANEL, HEADER), |ui| {
@@ -271,7 +272,11 @@ impl Window {
                         for track in &mut self.session.project.tracks {
                             ui.push_id(track.id.0, |ui| {
                                 ui.allocate_ui(vec2(TRACK_PANEL, ROW), |ui| {
-                                    self.session.dirty |= track_controls(ui, track);
+                                    let (changed, armed) = track_controls(ui, track);
+                                    self.session.dirty |= changed;
+                                    if let Some(armed) = armed {
+                                        arm_change = Some((track.id, armed));
+                                    }
                                 });
                             });
                         }
@@ -279,6 +284,13 @@ impl Window {
                             ui.weak("Add an audio track to begin");
                         }
                     });
+                    if let Some((track, armed)) = arm_change {
+                        self.notice = self
+                            .session
+                            .set_track_arm(track, armed)
+                            .err()
+                            .map(|error| (error.to_string(), true));
+                    }
                     let mut area = egui::ScrollArea::horizontal()
                         .id_salt("arrangement")
                         .auto_shrink(false)
@@ -359,6 +371,19 @@ impl Window {
             );
         }
         painter.rect_filled(ruler, 0.0, RAISED);
+        if let Some(window) = project.active_loop() {
+            let start = x_at(window.start);
+            let end = x_at(window.end);
+            body_painter.rect_filled(
+                Rect::from_min_max(pos2(start, ruler.bottom()), pos2(end, rect.bottom())),
+                0.0,
+                CYAN.gamma_multiply(0.055),
+            );
+            painter.hline(start..=end, ruler.top() + 2.0, Stroke::new(3.0, CYAN));
+            for x in [start, end] {
+                painter.vline(x, ruler.top()..=ruler.top() + 7.0, Stroke::new(2.0, CYAN));
+            }
+        }
         painter.hline(
             rect.x_range(),
             ruler.bottom(),
@@ -692,7 +717,7 @@ fn paint_waveform(
         x += step;
     }
 }
-fn track_controls(ui: &mut egui::Ui, track: &mut Track) -> bool {
+fn track_controls(ui: &mut egui::Ui, track: &mut Track) -> (bool, Option<bool>) {
     let mut changed = false;
     ui.horizontal(|ui| {
         let (marker, _) = ui.allocate_exact_size(vec2(5.0, 23.0), Sense::hover());
@@ -732,12 +757,13 @@ fn track_controls(ui: &mut egui::Ui, track: &mut Track) -> bool {
             )
             .changed();
     });
+    let mut armed = track.armed;
     ui.horizontal(|ui| {
         changed |= ui.toggle_value(&mut track.muted, "Mute").changed();
         changed |= ui.toggle_value(&mut track.solo, "Solo").changed();
-        changed |= ui.toggle_value(&mut track.armed, "Arm").changed();
+        ui.toggle_value(&mut armed, "Arm");
     });
-    changed
+    (changed, (armed != track.armed).then_some(armed))
 }
 
 #[cfg(test)]

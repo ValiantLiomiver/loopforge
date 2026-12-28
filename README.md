@@ -30,13 +30,13 @@ Indica la cartella in **Folder** e premi **Recover** per caricare la copia prece
 - Seleziona uno slot con un clic o dal menu **Select slot**. Trascinalo per spostarlo nella stessa corsia o su un'altra traccia. Creazione e trascinamento agganciano la posizione al battito. Tieni premuto **Shift** per posizionare al tick.
 - Per una destinazione precisa, scegli la traccia e il tick accanto a **To**, quindi premi **Move** o **Duplicate**. Senza una destinazione diversa, **Duplicate** posiziona la copia subito dopo lo slot originale. Con il focus su uno slot puoi usare anche **⌘/Ctrl+D** e **Delete**.
 - **Delete** rimuove lo slot dalla timeline e conserva il clip e il file WAV. Spostamenti e copie mantengono il riferimento al clip. Ferma il transport audio programmato prima di modificare gli slot.
-- La forma d'onda dei clip viene letta dal WAV in background. Un clic sul righello sposta la testina, **Follow** segue la riproduzione e **Zoom** regola la scala orizzontale. **Loop** ripete l'intero arrangiamento.
+- La forma d'onda dei clip viene letta dal WAV in background. Un clic sul righello sposta la testina, **Follow** segue la riproduzione e **Zoom** regola la scala orizzontale. **Loop** ripete la finestra impostata con **Loop start**, **Loop end** e **Set loop**.
 
 ## Registra e ascolta una take
 
 1. Premi **Save** per creare la cartella del progetto. Le registrazioni vengono scritte in `media/`.
 2. Apri **Audio devices and takes**. Seleziona input e output o mantieni i dispositivi predefiniti. **Input ch** sceglie il canale da registrare, numerato da 1. **Rate** e **Buffer** sostituiscono i valori del dispositivo quando abilitati. Premi **Apply** per applicare le impostazioni.
-3. Scegli una traccia dal selettore sopra la timeline e premi **Record**. Premi **Stop rec** per finalizzare la take e aggiungerla ai clip del progetto. Salva il progetto per conservare il riferimento alla take alla prossima apertura.
+3. Scegli una traccia dal selettore sopra la timeline e premi **Record take** in **Audio devices and takes**. Premi **Stop recording take** per finalizzare la take e aggiungerla ai clip del progetto. Salva il progetto per conservare il riferimento alla take alla prossima apertura.
 4. Seleziona la take in **Audio devices and takes** e premi **Play take**. **Stop take** interrompe l'ascolto.
 
 In **Audio devices and takes**, il controllo **Master** regola l'uscita della timeline e l'ascolto delle take, anche durante la riproduzione. Il meter indica il picco prima del clipping. Il gain è salvato nel progetto.
@@ -49,12 +49,14 @@ La registrazione manuale acquisisce un canale per volta in WAV PCM float a 32 bi
 
 1. Salva il progetto. Scegli una traccia e attiva **Arm**.
 2. Crea un **Recording target** di una battuta alla battuta 2 e un **Playback slot** della stessa durata alla battuta 4, sulla stessa traccia.
-3. A transport fermo, attiva **Schedule recording** e premi **Play**. Il motore registra quando raggiunge il target. Alla fine della take la riproduce nello slot programmato e la assegna a tutti i playback slot compatibili della traccia.
-4. Premi **Stop**, poi **Save** per conservare i riferimenti ai WAV. Puoi disattivare **Schedule recording** e premere **Play** per riascoltare l'arrangiamento.
+3. A transport fermo, premi **Record** nella barra superiore. Quando il pulsante mostra **Record armed**, premi **Play**. Il motore registra quando raggiunge il target. Una take completa disarma automaticamente la traccia, diventa riproducibile anche dal target e viene assegnata a tutti i playback slot compatibili della traccia.
+4. Premi **Stop**, poi **Save** per conservare i riferimenti ai WAV. Premi di nuovo **Record armed** a transport fermo per disattivare la registrazione e riascoltare l'arrangiamento con **Play**.
 
-Le tracce armate possono registrare in contemporanea dal canale d'ingresso selezionato. Due slot sono compatibili quando appartengono alla stessa traccia e hanno la stessa durata in tick. L'ultima take completata sostituisce le assegnazioni di quel gruppo. Uno slot già in riproduzione termina la take con cui è partito. Gain, pan, mute e solo si applicano al mix della timeline. Gli arm delle tracce, gli slot e il mixer vengono acquisiti all'avvio dello scheduler.
+Le tracce armate possono registrare in contemporanea dal canale d'ingresso selezionato. Due slot sono compatibili quando appartengono alla stessa traccia e hanno la stessa durata in tick. L'ultima take completata sostituisce le assegnazioni di quel gruppo. Uno slot già in riproduzione termina la take con cui è partito. Gain, pan, mute e solo si applicano al mix della timeline. Gli slot e il mixer vengono acquisiti all'avvio dello scheduler. **Arm** riabilita la registrazione sul prossimo target raggiunto e la take precedente resta assegnata fino al completamento della nuova. Puoi riarmare durante la riproduzione. Se il run era partito senza ingresso, Loopforge riavvia l'audio dalla posizione corrente per aprirlo.
 
-La pausa conserva il cursore e un'eventuale take in corso. Stop, seek e cambi di BPM o loop scartano le take parziali e conservano quelle completate. Un seek dentro un target salta quel target per il passaggio corrente. Un seek dentro uno slot playback prosegue dall'offset corrispondente. Con il loop, ogni target torna eleggibile una volta per giro. Senza target attivi o clip assegnati, il transport resta un'anteprima silenziosa.
+La pausa conserva il cursore e un'eventuale take in corso. Stop, seek e cambi di BPM o loop scartano le take parziali e conservano quelle completate. Un seek dentro un target salta quel target per il passaggio corrente. Un seek dentro uno slot playback prosegue dall'offset corrispondente. Senza target attivi o clip assegnati, il transport resta un'anteprima silenziosa.
+
+Imposta **Loop start** e **Loop end** in formato battuta.battito.tick e premi **Set loop**. Puoi scrivere solo il numero della battuta. Per ripetere le battute 2–4 usa `2` come inizio e `5` come fine esclusiva. **Loop** commuta la ripetizione conservando questi valori nel progetto. Con il loop attivo, **Play** parte dall'inizio della finestra se la testina è fuori. Per essere registrato, un target deve rientrare per intero nella finestra. I clip che la attraversano riprendono dall'offset corrispondente al punto di ingresso.
 
 ## Controllo MCP
 
@@ -82,7 +84,8 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | Tool | Operazioni |
 | --- | --- |
 | `project_status` | Stato del progetto, tracce, slot, BPM, metrica, sample rate e posizione del transport |
-| `project_configure` | Nome del progetto, BPM e loop |
+| `project_configure` | Nome del progetto, BPM e attivazione del loop |
+| `loop_configure` | Lettura e modifica dell'inizio e della fine esclusiva del loop in tick |
 | `project_open` / `project_save` | Apertura e salvataggio di una cartella progetto |
 | `project_check` / `project_recover` | Verifica dei due manifest e dei percorsi media, caricamento della copia precedente |
 | `transport` | Play, pause, stop e seek in tick |
@@ -110,6 +113,8 @@ Per posizioni precise, `slot_add` accetta `start_tick` e `duration_ticks` al pos
 | `slot_delete` | `{"slot_id":3}` |
 
 In `slot_move` e `slot_duplicate`, ometti `track_id` per usare la traccia di origine. Se ometti anche `start_tick` in `slot_duplicate`, la copia parte alla fine dell'originale.
+
+Per impostare una finestra di loop via MCP, chiama `loop_configure` con `{"start_tick":3840,"end_tick":15360,"enabled":true}`. In 4/4 corrisponde alle battute 2–4. Chiama lo stesso tool senza argomenti per leggere la finestra corrente. Dopo una take, riabilita la traccia con `track_update` e `{"track_id":1,"armed":true}`.
 
 Per controllare un salvataggio, chiama `project_check` con `{"folder":"Prova.loopforge"}`. Il risultato distingue manifest valido, assente o illeggibile e riporta i percorsi dei media indisponibili. Usa `project_recover` con lo stesso argomento per caricare la versione precedente, poi `project_save` per pubblicarla. Come per `project_open`, `discard_unsaved: true` autorizza lo scarto delle modifiche correnti.
 

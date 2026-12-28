@@ -3,7 +3,7 @@ use loopforge::{
     project::{self, PREVIOUS_FILE, SESSION_FILE},
     session::Session,
     timeline::{ClipId, SlotId, SlotType, TrackId},
-    transport::Tick,
+    transport::{LoopWindow, Tick},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -129,6 +129,14 @@ struct SchedulerConfigure {
     recording_enabled: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoopConfigure {
+    start_tick: Option<Tick>,
+    end_tick: Option<Tick>,
+    enabled: Option<bool>,
+}
+
 pub(super) fn tools() -> Value {
     let folder = json!({"type":"string","description":"Single project folder name inside the server's project root"});
     let flag = json!({"type":"boolean"});
@@ -189,6 +197,12 @@ pub(super) fn tools() -> Value {
             "Load the previous valid save as unsaved edits. Use project_save to publish it.",
             json!({"folder":folder,"discard_unsaved":flag}),
             &["folder"][..]
+        ),
+        tool(
+            "loop_configure",
+            "Set an inclusive loop start and exclusive loop end in ticks. Supply both boundaries, or omit both to read the current range or change only enabled.",
+            json!({"start_tick":tick,"end_tick":positive,"enabled":flag}),
+            &[][..]
         ),
         tool(
             "transport",
@@ -324,7 +338,7 @@ pub fn execute(
         "project_configure" => {
             let config: Configure = args(arguments)?;
             if (config.bpm.is_some() || config.looping.is_some())
-                && session.uses_audio_timeline()
+                && (session.uses_audio_timeline() || !session.can_edit_slots())
                 && session.is_playing()
             {
                 require_audio_project(session, root)?;
@@ -367,9 +381,32 @@ pub fn execute(
                 json!({"folder":input.folder,"name":session.project.metadata.name,"unsaved":session.dirty}),
             )
         }
+        "loop_configure" => {
+            let input: LoopConfigure = args(arguments)?;
+            let window = match (input.start_tick, input.end_tick) {
+                (Some(start), Some(end)) => Some(LoopWindow { start, end }),
+                (None, None) => None,
+                _ => return Err("Supply both start_tick and end_tick".into()),
+            };
+            if window.is_some() || input.enabled.is_some() {
+                if (session.uses_audio_timeline() || !session.can_edit_slots())
+                    && session.is_playing()
+                {
+                    require_audio_project(session, root)?;
+                }
+                session
+                    .configure_loop(window, input.enabled)
+                    .map_err(|error| error.to_string())?;
+            }
+            let window = session.project.loop_window();
+            Ok(
+                json!({"start_tick":window.start,"end_tick":window.end,"enabled":session.project.timeline.looping}),
+            )
+        }
         "transport" => {
             let input: Transport = args(arguments)?;
-            if matches!(input.action, Action::Play | Action::Seek) && session.uses_audio_timeline()
+            if matches!(input.action, Action::Play | Action::Seek)
+                && (session.uses_audio_timeline() || !session.can_edit_slots())
             {
                 require_audio_project(session, root)?;
             }
@@ -483,6 +520,17 @@ pub fn execute(
             {
                 return Err("Track gain or pan is out of range".into());
             }
+            if let Some(armed) = input.armed {
+                if armed
+                    && session.scheduled_recording
+                    && (session.is_playing() || !session.can_edit_slots())
+                {
+                    require_audio_project(session, root)?;
+                }
+                session
+                    .set_track_arm(input.track_id, armed)
+                    .map_err(|error| error.to_string())?;
+            }
             let track = session
                 .project
                 .tracks
@@ -506,9 +554,6 @@ pub fn execute(
             }
             if let Some(solo) = input.solo {
                 track.solo = solo;
-            }
-            if let Some(armed) = input.armed {
-                track.armed = armed;
             }
             session.dirty = true;
             Ok(json!({"track_id":track.id}))

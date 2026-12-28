@@ -4,7 +4,11 @@ use crate::{
     timeline::{ClipId, SlotId, SlotType, TrackId},
     transport::{SampleClock, Tick},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 const MAX_CAPTURE_FRAMES: u64 = 32_000_000;
 
@@ -23,6 +27,7 @@ struct Placement {
     start: u64,
     end: u64,
     gains: Stereo,
+    recording_target: bool,
     source: Option<Arc<Decoded>>,
 }
 
@@ -48,8 +53,9 @@ pub(super) struct Scheduler {
     pub clock: SampleClock,
     rate: u32,
     end: u64,
-    looping: bool,
+    loop_frames: Option<Range<u64>>,
     position: u64,
+    armed_tracks: HashSet<TrackId>,
     targets: Vec<Target>,
     placements: Vec<Placement>,
     next_target: usize,
@@ -68,11 +74,25 @@ impl Scheduler {
     ) -> Result<Self> {
         let clock = SampleClock::new(project.bpm, rate).ok_or("Invalid arrangement clock")?;
         let end = clock.frame_at(project.end());
-        let position = if start >= project.end() {
+        let loop_frames = project.active_loop().map(|window| window.frames(clock));
+        let requested = clock.frame_at(start);
+        let position = if let Some(range) = &loop_frames {
+            if range.contains(&requested) {
+                requested
+            } else {
+                range.start
+            }
+        } else if requested >= end {
             0
         } else {
-            clock.frame_at(start)
+            requested
         };
+        let armed_tracks = project
+            .tracks
+            .iter()
+            .filter(|track| armed && track.armed)
+            .map(|track| track.id)
+            .collect();
         let mut targets = Vec::new();
         let mut placements = Vec::new();
         let any_solo = project.tracks.iter().any(|track| track.solo);
@@ -90,64 +110,92 @@ impl Scheduler {
             for slot in &track.slots {
                 let start = clock.frame_at(slot.start);
                 let end = clock.frame_at(Tick(slot.start.0 + slot.duration.0));
-                match slot.kind {
-                    SlotType::RecordingTarget if armed && track.armed => {
-                        capture_budget = capture_budget.saturating_add(end - start);
-                        if capture_budget > MAX_CAPTURE_FRAMES {
-                            return Err(
-                                "Armed recording targets exceed the scheduled take buffer budget"
-                                    .into(),
-                            );
-                        }
-                        targets.push(Target {
-                            id: slot.id,
-                            track: track.id,
-                            duration: slot.duration,
-                            start,
-                            end,
-                        });
+                let recording_target = slot.kind == SlotType::RecordingTarget;
+                if recording_target
+                    && armed
+                    && loop_frames
+                        .as_ref()
+                        .is_none_or(|range| start >= range.start && end <= range.end)
+                {
+                    capture_budget = capture_budget.saturating_add(end - start);
+                    if capture_budget > MAX_CAPTURE_FRAMES {
+                        return Err("Recording targets in the playback range exceed the scheduled take buffer budget".into());
                     }
-                    SlotType::PlaybackSlot => placements.push(Placement {
+                    targets.push(Target {
+                        id: slot.id,
+                        track: track.id,
+                        duration: slot.duration,
+                        start,
+                        end,
+                    });
+                }
+                if recording_target || slot.kind == SlotType::PlaybackSlot {
+                    placements.push(Placement {
                         id: slot.id,
                         track: track.id,
                         duration: slot.duration,
                         start,
                         end,
                         gains,
+                        recording_target,
                         source: slot.clip_id.and_then(|id| clips.get(&id).cloned()),
-                    }),
-                    _ => {}
+                    });
                 }
             }
         }
         placements.sort_unstable_by_key(|slot| (slot.start, slot.id.0));
         targets.sort_unstable_by_key(|slot| (slot.start, slot.id.0));
-        let next_target = targets.partition_point(|slot| slot.start < position);
-        let next_placement = placements.partition_point(|slot| slot.start < position);
-        let voices = placements
-            .iter()
-            .take(next_placement)
-            .enumerate()
-            .filter(|(_, slot)| slot.end > position)
-            .filter_map(|(placement, slot)| {
-                slot.source
-                    .clone()
-                    .map(|source| Voice { placement, source })
-            })
-            .collect();
-        Ok(Self {
+        let mut scheduler = Self {
             clock,
             rate,
             end,
-            looping: project.timeline.looping,
+            loop_frames,
             position,
+            armed_tracks,
             targets,
             placements,
-            next_target,
-            next_placement,
+            next_target: 0,
+            next_placement: 0,
             captures: Vec::new(),
-            voices,
-        })
+            voices: Vec::new(),
+        };
+        scheduler.reposition(position);
+        Ok(scheduler)
+    }
+
+    fn reposition(&mut self, position: u64) {
+        self.position = position;
+        self.next_target = self.targets.partition_point(|slot| slot.start < position);
+        self.next_placement = self
+            .placements
+            .partition_point(|slot| slot.start < position);
+        self.voices.clear();
+        self.voices.extend(
+            self.placements
+                .iter()
+                .take(self.next_placement)
+                .enumerate()
+                .filter(|(_, slot)| slot.end > position)
+                .filter_map(|(placement, slot)| {
+                    slot.source
+                        .clone()
+                        .map(|source| Voice { placement, source })
+                }),
+        );
+    }
+
+    pub fn has_target(&self, track: TrackId) -> bool {
+        self.targets.iter().any(|target| target.track == track)
+    }
+
+    pub fn set_track_arm(&mut self, track: TrackId, armed: bool) {
+        if armed {
+            self.armed_tracks.insert(track);
+        } else {
+            self.armed_tracks.remove(&track);
+            self.captures
+                .retain(|capture| self.targets[capture.target].track != track);
+        }
     }
 
     pub fn position(&self) -> u64 {
@@ -157,7 +205,9 @@ impl Scheduler {
         self.position >= self.end
     }
     pub fn needs_input(&self) -> bool {
-        !self.targets.is_empty()
+        self.targets
+            .iter()
+            .any(|target| self.armed_tracks.contains(&target.track))
     }
 
     pub fn recording_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
@@ -177,7 +227,7 @@ impl Scheduler {
     }
 
     pub fn remaining_frames(&self) -> u64 {
-        if self.looping {
+        if self.loop_frames.is_some() {
             u64::MAX
         } else {
             self.end - self.position
@@ -193,10 +243,17 @@ impl Scheduler {
             .get(self.next_target)
             .filter(|target| target.start == self.position)
         {
-            self.captures.push(Capture {
-                target: self.next_target,
-                samples: Vec::with_capacity((target.end - target.start) as usize),
-            });
+            if self.armed_tracks.contains(&target.track)
+                && self
+                    .captures
+                    .iter()
+                    .all(|capture| self.targets[capture.target].track != target.track)
+            {
+                self.captures.push(Capture {
+                    target: self.next_target,
+                    samples: Vec::with_capacity((target.end - target.start) as usize),
+                });
+            }
             self.next_target += 1;
         }
         while let Some(slot) = self
@@ -204,7 +261,13 @@ impl Scheduler {
             .get(self.next_placement)
             .filter(|slot| slot.start == self.position)
         {
-            if let Some(source) = &slot.source {
+            if let Some(source) = &slot.source
+                && (!slot.recording_target
+                    || !self
+                        .captures
+                        .iter()
+                        .any(|capture| self.targets[capture.target].id == slot.id))
+            {
                 self.voices.push(Voice {
                     placement: self.next_placement,
                     source: source.clone(),
@@ -235,14 +298,17 @@ impl Scheduler {
             if target.end != self.position {
                 return true;
             }
+            self.armed_tracks.remove(&target.track);
             let audio = Arc::new(Decoded {
                 mono: std::mem::take(&mut capture.samples),
                 rate: self.rate,
             });
-            for slot in placements
-                .iter_mut()
-                .filter(|slot| slot.track == target.track && slot.duration == target.duration)
-            {
+            for slot in placements.iter_mut().filter(|slot| {
+                slot.id == target.id
+                    || (!slot.recording_target
+                        && slot.track == target.track
+                        && slot.duration == target.duration)
+            }) {
                 slot.source = Some(audio.clone());
             }
             completed.push(Take {
@@ -253,10 +319,10 @@ impl Scheduler {
             });
             false
         });
-        if self.finished() && self.looping {
-            self.position = 0;
-            self.next_target = 0;
-            self.next_placement = 0;
+        if let Some(range) = &self.loop_frames
+            && self.position >= range.end
+        {
+            self.reposition(range.start);
         }
         output
     }
@@ -265,7 +331,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::TimeSignature;
+    use crate::transport::{LoopWindow, TimeSignature};
 
     #[test]
     fn overlapping_tracks_capture_exact_boundaries_and_play_adjacent_slots() {
@@ -342,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn new_pass_restarts_targets_once_and_uses_the_previous_take() {
+    fn captured_take_repeats_until_the_track_is_explicitly_rearmed() {
         let mut project = Project::default();
         project.timeline.bars = 1;
         project.timeline.looping = true;
@@ -360,17 +426,110 @@ mod tests {
         let mut scheduler =
             Scheduler::new(&project, 8_000, Tick(0), true, &HashMap::new()).unwrap();
         let mut takes = Vec::new();
-        let mut render = || {
+        let mut render = |scheduler: &mut Scheduler, input| {
             (0..500)
-                .map(|frame| scheduler.frame(frame as f32 * 0.001, &mut takes)[0])
+                .map(|_| scheduler.frame(input, &mut takes)[0])
                 .collect::<Vec<_>>()
         };
-        let first = render();
-        let second = render();
+        let first = render(&mut scheduler, 0.25);
+        let second = render(&mut scheduler, 0.75);
+        assert!(scheduler.armed_tracks.is_empty());
+        scheduler.set_track_arm(TrackId(1), true);
+        let rearmed = render(&mut scheduler, 0.5);
+        let next = render(&mut scheduler, 0.75);
         assert_eq!(takes.len(), 2);
-        assert_eq!(takes[0].audio.mono.len(), 33);
-        assert_eq!(first[0], 0.0);
-        assert_eq!(second[0], takes[0].audio.mono[0]);
+        assert_eq!(takes[0].audio.mono, [0.25; 33]);
+        assert_eq!(takes[1].audio.mono, [0.5; 33]);
+        assert_eq!(
+            [first[0], second[0], rearmed[0], next[0]],
+            [0.0, 0.25, 0.25, 0.5]
+        );
+        assert_eq!([second[467], rearmed[467], next[467]], [0.25, 0.0, 0.5]);
         assert_eq!(scheduler.position(), 0);
+    }
+
+    #[test]
+    fn custom_loop_reenters_overlapping_playback_at_its_exact_offset() {
+        let mut project = Project::default();
+        project.timeline.looping = true;
+        project.timeline.loop_window = Some(LoopWindow {
+            start: Tick(24),
+            end: Tick(96),
+        });
+        let track = TrackId(1);
+        project.tracks[0].armed = true;
+        let playback = project
+            .add_slot(track, Tick(0), Tick(48), SlotType::PlaybackSlot)
+            .unwrap();
+        let wanted = project
+            .add_slot(track, Tick(48), Tick(12), SlotType::RecordingTarget)
+            .unwrap();
+        project
+            .add_slot(track, Tick(12), Tick(24), SlotType::RecordingTarget)
+            .unwrap();
+        project
+            .add_slot(track, Tick(84), Tick(24), SlotType::RecordingTarget)
+            .unwrap();
+        let clip = Arc::new(Decoded {
+            mono: (0..200).map(|index| index as f32 * 0.001).collect(),
+            rate: 8_000,
+        });
+        project.tracks[0]
+            .slots
+            .iter_mut()
+            .find(|slot| slot.id == playback)
+            .unwrap()
+            .clip_id = Some(ClipId(1));
+        let mut scheduler = Scheduler::new(
+            &project,
+            8_000,
+            Tick(0),
+            true,
+            &HashMap::from([(ClipId(1), clip.clone())]),
+        )
+        .unwrap();
+        let mut takes = Vec::new();
+        assert_eq!(scheduler.position(), 100);
+        for _ in 0..2 {
+            assert_eq!(scheduler.frame(0.5, &mut takes), [clip.mono[100]; 2]);
+            for _ in 1..300 {
+                scheduler.frame(0.5, &mut takes);
+            }
+            assert_eq!(scheduler.position(), 100);
+        }
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].slot, wanted);
+        assert_eq!(takes[0].audio.mono.len(), 50);
+    }
+
+    #[test]
+    fn disarming_discards_an_incomplete_take_and_overlaps_do_not_record_twice() {
+        let mut project = Project::default();
+        let track = TrackId(1);
+        project.tracks[0].armed = true;
+        project
+            .add_slot(track, Tick(0), Tick(24), SlotType::RecordingTarget)
+            .unwrap();
+        let second = project
+            .add_slot(track, Tick(12), Tick(24), SlotType::RecordingTarget)
+            .unwrap();
+        project
+            .add_slot(track, Tick(14), Tick(16), SlotType::RecordingTarget)
+            .unwrap();
+        let mut scheduler =
+            Scheduler::new(&project, 8_000, Tick(0), true, &HashMap::new()).unwrap();
+        let mut takes = Vec::new();
+        for _ in 0..20 {
+            scheduler.frame(0.25, &mut takes);
+        }
+        scheduler.set_track_arm(track, false);
+        assert!(scheduler.recording_slots().next().is_none());
+        scheduler.set_track_arm(track, true);
+        for _ in 20..200 {
+            scheduler.frame(0.5, &mut takes);
+        }
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].slot, second);
+        assert_eq!(takes[0].audio.mono, [0.5; 100]);
     }
 }

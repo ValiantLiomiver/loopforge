@@ -9,7 +9,7 @@ use crate::{
     timeline::{
         AudioClip, PlaybackState, RecordingSlot, RecordingState, SlotId, SlotType, Track, TrackId,
     },
-    transport::{SampleClock, Tick, TimeSignature},
+    transport::{LoopWindow, SampleClock, Tick, TimeSignature},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Component};
@@ -26,6 +26,8 @@ pub struct Metadata {
 pub struct TimelineSettings {
     pub bars: u32,
     pub looping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_window: Option<LoopWindow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,6 +60,7 @@ impl Default for Project {
             timeline: TimelineSettings {
                 bars: 16,
                 looping: false,
+                loop_window: None,
             },
             tracks: vec![Track::new(TrackId(1), "Audio 1".into())],
             clips: Vec::new(),
@@ -69,6 +72,26 @@ impl Default for Project {
 impl Project {
     pub fn end(&self) -> Tick {
         Tick(u64::from(self.timeline.bars) * self.time_signature.bar_ticks())
+    }
+
+    pub fn loop_window(&self) -> LoopWindow {
+        self.timeline.loop_window.unwrap_or(LoopWindow {
+            start: Tick(0),
+            end: self.end(),
+        })
+    }
+
+    pub fn active_loop(&self) -> Option<LoopWindow> {
+        self.timeline.looping.then(|| self.loop_window())
+    }
+
+    pub fn validate_loop_window(&self, window: LoopWindow) -> Result<(), &'static str> {
+        if window.start >= window.end || window.end > self.end() {
+            return Err(
+                "Loop start must precede the end, and both must fit inside the arrangement",
+            );
+        }
+        Ok(())
     }
 
     pub fn add_track(&mut self) -> Result<TrackId, &'static str> {
@@ -218,6 +241,8 @@ impl Project {
         if !self.time_signature.is_valid() || !(1..=MAX_BARS).contains(&self.timeline.bars) {
             return Err("Invalid time signature or arrangement length");
         }
+
+        self.validate_loop_window(self.loop_window())?;
 
         let mut clip_ids = HashSet::new();
         for clip in &self.clips {

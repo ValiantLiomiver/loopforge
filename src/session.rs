@@ -1,8 +1,11 @@
 use crate::{
-    audio::{Activity, Audio, MAX_MASTER_DB, MIN_MASTER_DB, TimelinePhase, TimelineStatus},
+    audio::{
+        Activity, ArmChange, Audio, MAX_MASTER_DB, MIN_MASTER_DB, TimelineEvent, TimelinePhase,
+        TimelineStatus,
+    },
     project::{self, Project},
     timeline::{AudioClip, ClipId, SlotId, SlotType, TrackId},
-    transport::{PlayState, PreviewClock, SampleClock, Tick, Transport},
+    transport::{LoopWindow, PlayState, PreviewClock, SampleClock, Tick, Transport},
 };
 use serde::Serialize;
 use std::{
@@ -173,7 +176,10 @@ impl Session {
     pub fn uses_audio_timeline(&self) -> bool {
         self.project.tracks.iter().any(|track| {
             track.slots.iter().any(|slot| {
-                (slot.kind == SlotType::PlaybackSlot && slot.clip_id.is_some())
+                (matches!(
+                    slot.kind,
+                    SlotType::PlaybackSlot | SlotType::RecordingTarget
+                ) && slot.clip_id.is_some())
                     || (self.scheduled_recording
                         && track.armed
                         && slot.kind == SlotType::RecordingTarget)
@@ -195,7 +201,7 @@ impl Session {
                 frames,
                 clock,
                 self.project.end(),
-                self.project.timeline.looping,
+                self.project.active_loop(),
             );
         }
         self.last_update = now;
@@ -219,8 +225,21 @@ impl Session {
     fn collect_takes(&mut self) {
         for event in self.audio.take_events() {
             match event {
-                Ok(take) => self.apply_take(take.slot, take.duration, take.clip),
-                Err(message) => self.last_take_error = Some(message),
+                TimelineEvent::Disarmed(track) => {
+                    if let Some(track) = self
+                        .project
+                        .tracks
+                        .iter_mut()
+                        .find(|candidate| candidate.id == track)
+                    {
+                        self.dirty |= track.armed;
+                        track.armed = false;
+                    }
+                }
+                TimelineEvent::TakeSaved(Ok(take)) => {
+                    self.apply_take(take.slot, take.duration, take.clip)
+                }
+                TimelineEvent::TakeSaved(Err(message)) => self.last_take_error = Some(message),
             }
         }
     }
@@ -264,7 +283,8 @@ impl Session {
             self.last_take_error = None;
         }
         self.last_update = Instant::now();
-        self.transport.play(self.clock(), self.project.end());
+        self.transport
+            .play(self.clock(), self.project.end(), self.project.active_loop());
         Ok(())
     }
 
@@ -295,7 +315,16 @@ impl Session {
 
     pub fn seek(&mut self, tick: Tick) -> io::Result<()> {
         self.sync_timeline();
-        let restart = self.timeline_live && self.is_playing();
+        let playing = self.is_playing();
+        let restart = self.timeline_live && playing;
+        let tick = if playing
+            && let Some(window) = self.project.active_loop()
+            && (tick < window.start || tick >= window.end)
+        {
+            window.start
+        } else {
+            tick
+        };
         self.end_timeline()?;
         if restart {
             self.transport.pause();
@@ -309,42 +338,103 @@ impl Session {
         Ok(())
     }
 
+    pub fn set_track_arm(&mut self, id: TrackId, armed: bool) -> io::Result<()> {
+        self.sync_timeline();
+        let index = self
+            .project
+            .tracks
+            .iter()
+            .position(|track| track.id == id)
+            .ok_or_else(|| io::Error::other("Track does not exist"))?;
+        let running = self.is_playing();
+        let needs_input = if self.timeline_live {
+            matches!(
+                self.audio
+                    .set_timeline_track_arm(id, armed)
+                    .map_err(io::Error::other)?,
+                ArmChange::NeedsInput
+            )
+        } else {
+            false
+        };
+        if needs_input {
+            let tick = self.status().tick;
+            self.end_timeline()?;
+            self.transport.seek(self.clock(), tick, self.project.end());
+        }
+        self.dirty |= self.project.tracks[index].armed != armed;
+        self.project.tracks[index].armed = armed;
+        if running && !self.timeline_live && self.uses_audio_timeline() {
+            self.transport.pause();
+            self.play()?;
+        }
+        Ok(())
+    }
+
     pub fn configure(
         &mut self,
         name: Option<String>,
         bpm: Option<u32>,
         looping: Option<bool>,
     ) -> io::Result<()> {
+        self.configure_timing(bpm, looping, None)?;
+        if let Some(name) = name {
+            self.dirty |= self.project.metadata.name != name;
+            self.project.metadata.name = name;
+        }
+        Ok(())
+    }
+
+    pub fn configure_loop(
+        &mut self,
+        window: Option<LoopWindow>,
+        looping: Option<bool>,
+    ) -> io::Result<()> {
+        if let Some(window) = window {
+            self.project
+                .validate_loop_window(window)
+                .map_err(io::Error::other)?;
+        }
+        self.configure_timing(None, looping, window)
+    }
+
+    fn configure_timing(
+        &mut self,
+        bpm: Option<u32>,
+        looping: Option<bool>,
+        window: Option<LoopWindow>,
+    ) -> io::Result<()> {
         if bpm.is_some_and(|bpm| SampleClock::new(bpm, self.project.sample_rate).is_none()) {
             return Err(io::Error::other("BPM must be between 20 and 400"));
         }
         self.sync_timeline();
-        let bpm_changed = bpm.is_some_and(|bpm| bpm != self.project.bpm);
-        let loop_changed = looping.is_some_and(|looping| looping != self.project.timeline.looping);
-        if bpm_changed || loop_changed {
-            let tick = self.status().tick;
-            let restart = self.timeline_live && self.is_playing();
+        let bpm = bpm.unwrap_or(self.project.bpm);
+        let looping = looping.unwrap_or(self.project.timeline.looping);
+        let window_changed = window.is_some_and(|window| window != self.project.loop_window());
+        let timing_changed = bpm != self.project.bpm
+            || looping != self.project.timeline.looping
+            || (looping && window_changed);
+        let tick = self.status().tick;
+        let restart = timing_changed && self.timeline_live && self.is_playing();
+        if timing_changed {
             self.end_timeline()?;
             if restart {
                 self.transport.pause();
             }
-            if let Some(bpm) = bpm {
-                self.project.bpm = bpm;
-            }
-            if let Some(looping) = looping {
-                self.project.timeline.looping = looping;
-            }
+        }
+        self.project.bpm = bpm;
+        self.project.timeline.looping = looping;
+        if window_changed {
+            self.project.timeline.loop_window = window;
+        }
+        self.dirty |= timing_changed || window_changed;
+        if timing_changed {
             self.transport.seek(self.clock(), tick, self.project.end());
             self.preview = PreviewClock::default();
             self.last_update = Instant::now();
-            self.dirty = true;
-            if restart {
-                self.play()?;
-            }
         }
-        if let Some(name) = name {
-            self.dirty |= self.project.metadata.name != name;
-            self.project.metadata.name = name;
+        if restart {
+            self.play()?;
         }
         Ok(())
     }
