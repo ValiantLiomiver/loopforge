@@ -1,0 +1,284 @@
+use loopforge::{
+    project::SESSION_FILE,
+    session::Session,
+    timeline::{SlotType, TrackId},
+    transport::Tick,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Configure {
+    name: Option<String>,
+    bpm: Option<u32>,
+    looping: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    folder: String,
+    #[serde(default)]
+    discard_unsaved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    folder: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Play,
+    Pause,
+    Stop,
+    Seek,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transport {
+    action: Action,
+    tick: Option<Tick>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackUpdate {
+    track_id: TrackId,
+    name: Option<String>,
+    color: Option<[u8; 3]>,
+    gain_db: Option<f32>,
+    pan: Option<f32>,
+    muted: Option<bool>,
+    solo: Option<bool>,
+    armed: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotAdd {
+    track_id: TrackId,
+    start_bar: u32,
+    duration_bars: u32,
+    kind: SlotType,
+}
+
+pub(super) fn tools() -> Value {
+    let folder = json!({"type":"string","description":"Single project folder name inside the server's project root"});
+    let flag = json!({"type":"boolean"});
+    let positive = json!({"type":"integer","minimum":1});
+    let tool = |name, description, properties, required| {
+        json!({
+            "name": name, "description": description,
+            "inputSchema": {"type":"object", "properties":properties,
+                            "required":required, "additionalProperties":false}
+        })
+    };
+    json!([
+        tool(
+            "project_status",
+            "Read the current project, all tracks and slots, and transport position.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
+            "project_configure",
+            "Change project name, tempo, or arrangement looping.",
+            json!({"name":{"type":"string"},"bpm":{"type":"integer","minimum":20,"maximum":400},"looping":flag}),
+            &[][..]
+        ),
+        tool(
+            "project_open",
+            "Open a saved project folder. Explicitly discard any unsaved edits if intended.",
+            json!({"folder":folder,"discard_unsaved":flag}),
+            &["folder"][..]
+        ),
+        tool(
+            "project_save",
+            "Save the current project. Set overwrite to replace a different saved session.",
+            json!({"folder":folder,"overwrite":flag}),
+            &["folder"][..]
+        ),
+        tool(
+            "transport",
+            "Play, pause, stop (rewind), or seek. Seek takes a tick at 960 ticks per quarter note.",
+            json!({"action":{"enum":["play","pause","stop","seek"]},"tick":{"type":"integer","minimum":0}}),
+            &["action"][..]
+        ),
+        tool(
+            "track_add",
+            "Add an audio track and return its ID.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
+            "track_update",
+            "Set an audio track's name, RGB color, gain, pan, mute, solo, or record arm.",
+            json!({"track_id":positive,"name":{"type":"string"},
+                "color":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":255}},
+                "gain_db":{"type":"number","minimum":-60,"maximum":12},
+                "pan":{"type":"number","minimum":-1,"maximum":1},
+                "muted":flag,"solo":flag,"armed":flag}),
+            &["track_id"][..]
+        ),
+        tool(
+            "slot_add",
+            "Add a recording, playback, or empty slot. Bars are 1-based.",
+            json!({"track_id":positive,"start_bar":positive,"duration_bars":positive,
+                "kind":{"enum":["recording_target","playback_slot","empty_slot"]}}),
+            &["track_id", "start_bar", "duration_bars", "kind"][..]
+        ),
+    ])
+}
+
+pub fn execute(
+    session: &mut Session,
+    root: &Path,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    fn args<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, String> {
+        serde_json::from_value(arguments).map_err(|error| error.to_string())
+    }
+
+    match name {
+        "project_status" => {
+            let _: Empty = args(arguments)?;
+            Ok(
+                json!({"project":session.project,"transport":session.status(),"unsaved":session.dirty}),
+            )
+        }
+        "project_configure" => {
+            let config: Configure = args(arguments)?;
+            session.configure(config.name, config.bpm, config.looping)?;
+            Ok(
+                json!({"name":session.project.metadata.name,"bpm":session.project.bpm,
+                "looping":session.project.timeline.looping}),
+            )
+        }
+        "project_open" => {
+            let input: Open = args(arguments)?;
+            session
+                .open(&project_folder(root, &input.folder)?, input.discard_unsaved)
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"folder":input.folder, "name":session.project.metadata.name}))
+        }
+        "project_save" => {
+            let input: Save = args(arguments)?;
+            session
+                .save(&project_folder(root, &input.folder)?, input.overwrite)
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"folder":input.folder}))
+        }
+        "transport" => {
+            let input: Transport = args(arguments)?;
+            match (input.action, input.tick) {
+                (Action::Play, None) => session.play(),
+                (Action::Pause, None) => session.pause(),
+                (Action::Stop, None) => session.stop(),
+                (Action::Seek, Some(tick)) if tick <= session.project.end() => session.seek(tick),
+                (Action::Seek, _) => {
+                    return Err("Seek requires a tick inside the arrangement".into());
+                }
+                _ => return Err("A tick is only valid for seek".into()),
+            }
+            Ok(json!(session.status()))
+        }
+        "track_add" => {
+            let _: Empty = args(arguments)?;
+            let id = session.project.add_track()?;
+            session.dirty = true;
+            Ok(json!({"track_id":id}))
+        }
+        "track_update" => {
+            let input: TrackUpdate = args(arguments)?;
+            if input
+                .gain_db
+                .is_some_and(|gain| !(-60.0..=12.0).contains(&gain))
+                || input.pan.is_some_and(|pan| !(-1.0..=1.0).contains(&pan))
+            {
+                return Err("Track gain or pan is out of range".into());
+            }
+            let track = session
+                .project
+                .tracks
+                .iter_mut()
+                .find(|track| track.id == input.track_id)
+                .ok_or("Track does not exist")?;
+            if let Some(name) = input.name {
+                track.name = name;
+            }
+            if let Some(color) = input.color {
+                track.color = color;
+            }
+            if let Some(gain_db) = input.gain_db {
+                track.gain_db = gain_db;
+            }
+            if let Some(pan) = input.pan {
+                track.pan = pan;
+            }
+            if let Some(muted) = input.muted {
+                track.muted = muted;
+            }
+            if let Some(solo) = input.solo {
+                track.solo = solo;
+            }
+            if let Some(armed) = input.armed {
+                track.armed = armed;
+            }
+            session.dirty = true;
+            Ok(json!({"track_id":track.id}))
+        }
+        "slot_add" => {
+            let input: SlotAdd = args(arguments)?;
+            let start_bar = input
+                .start_bar
+                .checked_sub(1)
+                .ok_or("Start bar must be at least 1")?;
+            let bar_ticks = session.project.time_signature.bar_ticks();
+            let start = Tick(u64::from(start_bar) * bar_ticks);
+            let duration = Tick(u64::from(input.duration_bars) * bar_ticks);
+            let id = session
+                .project
+                .add_slot(input.track_id, start, duration, input.kind)?;
+            session.dirty = true;
+            Ok(json!({"slot_id":id}))
+        }
+        _ => Err("Unknown tool".into()),
+    }
+}
+
+fn project_folder(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = Path::new(name);
+    let mut parts = path.components();
+    if !matches!(parts.next(), Some(Component::Normal(part)) if part == name)
+        || parts.next().is_some()
+        || name.contains(['\\', ':'])
+        || name.trim().is_empty()
+    {
+        return Err("Provide a single project folder name".into());
+    }
+    let folder = root.join(path);
+    for path in [&folder, &folder.join("media"), &folder.join(SESSION_FILE)] {
+        match path.symlink_metadata() {
+            Ok(info) if info.is_symlink() => {
+                return Err("Symbolic links are unavailable through MCP".into());
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(folder)
+}
