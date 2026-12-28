@@ -1,7 +1,7 @@
 use crate::{
-    audio::{Activity, Audio},
+    audio::{Activity, Audio, TimelinePhase, TimelineStatus},
     project::{self, Project},
-    timeline::{AudioClip, ClipId, TrackId},
+    timeline::{AudioClip, ClipId, SlotType, TrackId},
     transport::{PlayState, PreviewClock, SampleClock, Tick, Transport},
 };
 use serde::Serialize;
@@ -15,6 +15,9 @@ pub struct Session {
     pub project: Project,
     pub audio: Audio,
     transport: Transport,
+    timeline_live: bool,
+    pub scheduled_recording: bool,
+    pub last_take_error: Option<String>,
     preview: PreviewClock,
     last_update: Instant,
     pub dirty: bool,
@@ -37,6 +40,9 @@ impl Default for Session {
             project: Project::default(),
             audio: Audio::default(),
             transport: Transport::default(),
+            timeline_live: false,
+            scheduled_recording: false,
+            last_take_error: None,
             preview: PreviewClock::default(),
             last_update: Instant::now(),
             dirty: false,
@@ -52,32 +58,73 @@ impl Session {
     }
 
     pub fn status(&self) -> TransportStatus {
-        let tick = self
-            .clock()
-            .tick_at(self.transport.frame())
-            .min(self.project.end());
+        let audio = self.audio.status();
+        let label = |state| match state {
+            PlayState::Playing => "playing",
+            PlayState::Paused => "paused",
+            PlayState::Stopped => "stopped",
+        };
+        let (tick, frame, state) =
+            if let Some(timeline) = audio.timeline.filter(|_| self.timeline_live) {
+                let state = match timeline.phase {
+                    TimelinePhase::Playing => PlayState::Playing,
+                    TimelinePhase::Paused => PlayState::Paused,
+                    TimelinePhase::Stopped => PlayState::Stopped,
+                };
+                (timeline.tick, timeline.frame, state)
+            } else {
+                (
+                    self.clock().tick_at(self.transport.frame()),
+                    self.transport.frame(),
+                    self.transport.state(),
+                )
+            };
+        let tick = tick.min(self.project.end());
         let (bar, beat) = self.project.time_signature.bar_beat(tick);
         TransportStatus {
-            state: match self.transport.state() {
-                PlayState::Playing => "playing",
-                PlayState::Paused => "paused",
-                PlayState::Stopped => "stopped",
-            },
-            sample_frame: self.transport.frame(),
+            state: label(state),
+            sample_frame: frame,
             tick,
             bar,
             beat,
-            audio_online: !matches!(self.audio.status().activity, Activity::Idle),
+            audio_online: !matches!(audio.activity, Activity::Idle),
         }
     }
 
+    pub fn scheduler_status(&self) -> Option<TimelineStatus> {
+        self.audio.status().timeline
+    }
+
+    pub fn configure_scheduler(&mut self, recording_enabled: bool) -> io::Result<()> {
+        self.sync_timeline();
+        if self.status().state != "stopped" {
+            return Err(io::Error::other(
+                "Stop the transport before changing scheduled recording",
+            ));
+        }
+        self.scheduled_recording = recording_enabled;
+        Ok(())
+    }
+
+    pub fn uses_audio_timeline(&self) -> bool {
+        self.project.tracks.iter().any(|track| {
+            track.slots.iter().any(|slot| {
+                (slot.kind == SlotType::PlaybackSlot && slot.clip_id.is_some())
+                    || (self.scheduled_recording
+                        && track.armed
+                        && slot.kind == SlotType::RecordingTarget)
+            })
+        })
+    }
+
     pub fn is_playing(&self) -> bool {
-        self.transport.state() == PlayState::Playing
+        self.status().state == "playing"
     }
 
     pub fn advance(&mut self) {
+        self.sync_timeline();
         let now = Instant::now();
-        if self.is_playing() {
+        if !self.timeline_live && self.transport.state() == PlayState::Playing {
             let clock = self.clock();
             let frames = self.preview.frames_elapsed(now - self.last_update, clock);
             self.transport.advance(
@@ -90,25 +137,112 @@ impl Session {
         self.last_update = now;
     }
 
-    pub fn play(&mut self) {
-        if !self.is_playing() {
-            self.last_update = Instant::now();
-            self.transport.play(self.clock(), self.project.end());
+    pub fn sync_timeline(&mut self) {
+        self.collect_takes();
+        if self.timeline_live
+            && let Some(timeline) = self.scheduler_status()
+            && timeline.phase == TimelinePhase::Stopped
+        {
+            // A stopped snapshot is published after the media writer has drained.
+            self.collect_takes();
+            self.timeline_live = false;
+            self.transport.stop();
+            self.transport
+                .seek(self.clock(), timeline.tick, self.project.end());
         }
     }
 
-    pub fn pause(&mut self) {
-        self.transport.pause();
+    fn collect_takes(&mut self) {
+        for event in self.audio.take_events() {
+            match event {
+                Ok(take) => self.apply_take(take.slot, take.duration, take.clip),
+                Err(message) => self.last_take_error = Some(message),
+            }
+        }
     }
 
-    pub fn stop(&mut self) {
+    fn apply_take(&mut self, source: crate::timeline::SlotId, duration: Tick, clip: AudioClip) {
+        if let Some(track) = self
+            .project
+            .tracks
+            .iter_mut()
+            .find(|track| Some(track.id) == clip.track_id)
+        {
+            for slot in &mut track.slots {
+                if slot.id == source
+                    || (slot.kind == SlotType::PlaybackSlot && slot.duration == duration)
+                {
+                    slot.clip_id = Some(clip.id);
+                }
+            }
+        }
+        self.project.clips.push(clip);
+        self.dirty = true;
+    }
+
+    pub fn play(&mut self) -> io::Result<()> {
+        self.sync_timeline();
+        if self.timeline_live {
+            self.audio.pause_timeline(false).map_err(io::Error::other)?;
+        } else if self.transport.state() != PlayState::Playing && self.uses_audio_timeline() {
+            let directory = self.saved_directory.clone().ok_or_else(|| {
+                io::Error::other("Save the project in a folder before starting scheduled audio")
+            })?;
+            self.audio
+                .start_timeline(
+                    self.project.clone(),
+                    directory,
+                    self.status().tick,
+                    self.scheduled_recording,
+                )
+                .map_err(io::Error::other)?;
+            self.timeline_live = true;
+            self.last_take_error = None;
+        }
+        self.last_update = Instant::now();
+        self.transport.play(self.clock(), self.project.end());
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> io::Result<()> {
+        self.sync_timeline();
+        if self.timeline_live {
+            self.audio.pause_timeline(true).map_err(io::Error::other)?;
+        }
+        self.transport.pause();
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.end_timeline()?;
         self.transport.stop();
         self.preview = PreviewClock::default();
+        Ok(())
     }
 
-    pub fn seek(&mut self, tick: Tick) {
+    fn end_timeline(&mut self) -> io::Result<()> {
+        if self.timeline_live || self.scheduler_status().is_some() {
+            self.audio.stop_timeline().map_err(io::Error::other)?;
+            self.timeline_live = false;
+        }
+        self.collect_takes();
+        Ok(())
+    }
+
+    pub fn seek(&mut self, tick: Tick) -> io::Result<()> {
+        self.sync_timeline();
+        let restart = self.timeline_live && self.is_playing();
+        self.end_timeline()?;
+        if restart {
+            self.transport.pause();
+        }
         self.transport.seek(self.clock(), tick, self.project.end());
         self.preview = PreviewClock::default();
+        self.last_update = Instant::now();
+        if restart && tick < self.project.end() {
+            self.play()?;
+        }
+        Ok(())
     }
 
     pub fn configure(
@@ -116,30 +250,43 @@ impl Session {
         name: Option<String>,
         bpm: Option<u32>,
         looping: Option<bool>,
-    ) -> Result<(), &'static str> {
-        if let Some(bpm) = bpm {
-            if SampleClock::new(bpm, self.project.sample_rate).is_none() {
-                return Err("BPM must be between 20 and 400");
+    ) -> io::Result<()> {
+        if bpm.is_some_and(|bpm| SampleClock::new(bpm, self.project.sample_rate).is_none()) {
+            return Err(io::Error::other("BPM must be between 20 and 400"));
+        }
+        self.sync_timeline();
+        let bpm_changed = bpm.is_some_and(|bpm| bpm != self.project.bpm);
+        let loop_changed = looping.is_some_and(|looping| looping != self.project.timeline.looping);
+        if bpm_changed || loop_changed {
+            let tick = self.status().tick;
+            let restart = self.timeline_live && self.is_playing();
+            self.end_timeline()?;
+            if restart {
+                self.transport.pause();
             }
-            if self.project.bpm != bpm {
-                let tick = self.status().tick;
+            if let Some(bpm) = bpm {
                 self.project.bpm = bpm;
-                self.seek(tick);
-                self.dirty = true;
+            }
+            if let Some(looping) = looping {
+                self.project.timeline.looping = looping;
+            }
+            self.transport.seek(self.clock(), tick, self.project.end());
+            self.preview = PreviewClock::default();
+            self.last_update = Instant::now();
+            self.dirty = true;
+            if restart {
+                self.play()?;
             }
         }
         if let Some(name) = name {
             self.dirty |= self.project.metadata.name != name;
             self.project.metadata.name = name;
         }
-        if let Some(looping) = looping {
-            self.dirty |= self.project.timeline.looping != looping;
-            self.project.timeline.looping = looping;
-        }
         Ok(())
     }
 
     pub fn open(&mut self, directory: &Path, discard_unsaved: bool) -> io::Result<()> {
+        self.sync_timeline();
         if self.dirty && !discard_unsaved {
             return Err(io::Error::other(
                 "Unsaved changes. Save first or explicitly discard them.",
@@ -149,7 +296,9 @@ impl Session {
         let project = project::load(directory)?;
         self.audio.stop_playback().map_err(io::Error::other)?;
         self.project = project;
-        self.stop();
+        self.stop()?;
+        self.scheduled_recording = false;
+        self.last_take_error = None;
         self.saved_directory = Some(
             directory
                 .canonicalize()
@@ -160,6 +309,7 @@ impl Session {
     }
 
     pub fn record_audio(&mut self, track_id: TrackId) -> io::Result<()> {
+        self.sync_timeline();
         if !self.project.tracks.iter().any(|track| track.id == track_id) {
             return Err(io::Error::other("Track does not exist"));
         }
@@ -216,6 +366,11 @@ impl Session {
     }
 
     fn check_recording(&self) -> io::Result<()> {
+        if self.timeline_live {
+            return Err(io::Error::other(
+                "Stop scheduled transport before opening or saving a project",
+            ));
+        }
         if matches!(self.audio.status().activity, Activity::Recording { .. }) {
             Err(io::Error::other(
                 "Finish recording before opening or saving a project",
@@ -235,6 +390,7 @@ impl Session {
     }
 
     pub fn save(&mut self, directory: &Path, overwrite: bool) -> io::Result<()> {
+        self.sync_timeline();
         self.check_recording()?;
         let same_directory = self.is_saved_directory(directory);
         let replace = overwrite || same_directory;
@@ -253,5 +409,59 @@ impl Session {
         );
         self.dirty = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_clip_is_assigned_only_to_matching_slots_on_its_track() {
+        let mut session = Session::default();
+        let track = TrackId(1);
+        let other = session.project.add_track().unwrap();
+        let duration = Tick(960);
+        let source = session
+            .project
+            .add_slot(track, Tick(0), duration, SlotType::RecordingTarget)
+            .unwrap();
+        for (track, start, length, kind) in [
+            (track, Tick(960), duration, SlotType::PlaybackSlot),
+            (track, Tick(1920), duration, SlotType::PlaybackSlot),
+            (track, Tick(2880), Tick(480), SlotType::PlaybackSlot),
+            (track, Tick(3840), duration, SlotType::EmptySlot),
+            (other, Tick(0), duration, SlotType::PlaybackSlot),
+        ] {
+            session
+                .project
+                .add_slot(track, start, length, kind)
+                .unwrap();
+        }
+        let clip = AudioClip {
+            id: ClipId(1),
+            track_id: Some(track),
+            name: "Take 1".into(),
+            path: "media/take.wav".into(),
+        };
+        session.apply_take(source, duration, clip);
+        let refs: Vec<_> = session.project.tracks[0]
+            .slots
+            .iter()
+            .map(|slot| slot.clip_id)
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                Some(ClipId(1)),
+                Some(ClipId(1)),
+                Some(ClipId(1)),
+                None,
+                None
+            ]
+        );
+        assert_eq!(session.project.tracks[1].slots[0].clip_id, None);
+        assert!(session.dirty);
+        session.project.validate().unwrap();
     }
 }

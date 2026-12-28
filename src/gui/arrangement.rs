@@ -84,6 +84,7 @@ impl Window {
                 Color32::LIGHT_GRAY,
             );
         }
+        let active = self.session.scheduler_status();
         for (index, track) in self.session.project.tracks.iter().enumerate() {
             if y_at(index + 1) < clip.top() || y_at(index) > clip.bottom() {
                 continue;
@@ -113,7 +114,16 @@ impl Window {
                     ),
                 };
                 painter.rect_filled(slot_rect, 4.0, fill);
-                painter.rect_stroke(slot_rect, 4.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+                let active = active.as_ref().is_some_and(|timeline| {
+                    timeline.recording_slots.contains(&slot.id)
+                        || timeline.playback_slots.contains(&slot.id)
+                });
+                painter.rect_stroke(
+                    slot_rect,
+                    4.0,
+                    Stroke::new(if active { 3.0 } else { 1.0 }, edge),
+                    StrokeKind::Inside,
+                );
                 let label = slot
                     .clip_id
                     .and_then(|id| self.session.project.clips.iter().find(|clip| clip.id == id))
@@ -134,7 +144,9 @@ impl Window {
             let bar = ((pointer.x - rect.left()) / BAR).clamp(0.0, count as f32);
             if pointer.y < y_at(0) {
                 let tick = Tick((bar * meter.bar_ticks() as f32) as u64);
-                self.session.seek(tick);
+                if let Err(error) = self.session.seek(tick) {
+                    self.notice = Some((error.to_string(), true));
+                }
             } else {
                 let row = ((pointer.y - y_at(0)) / ROW) as usize;
                 if let Some(track) = self.session.project.tracks.get(row) {

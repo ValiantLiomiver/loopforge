@@ -57,6 +57,15 @@ impl TakeFile {
     }
 }
 
+pub(super) fn write_take(path: PathBuf, rate: u32, samples: &[f32]) -> Result<()> {
+    let mut take = TakeFile::new(path, rate)?;
+    let writer = take.writer.as_mut().expect("open take");
+    for &sample in samples {
+        writer.write_sample(sample)?;
+    }
+    take.publish()
+}
+
 impl Drop for TakeFile {
     fn drop(&mut self) {
         drop(self.writer.take());

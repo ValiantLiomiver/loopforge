@@ -87,6 +87,12 @@ struct PlayClip {
     clip_id: ClipId,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchedulerConfigure {
+    recording_enabled: bool,
+}
+
 pub(super) fn tools() -> Value {
     let folder = json!({"type":"string","description":"Single project folder name inside the server's project root"});
     let flag = json!({"type":"boolean"});
@@ -175,6 +181,18 @@ pub(super) fn tools() -> Value {
             &[][..]
         ),
         tool(
+            "scheduler_configure",
+            "Enable or disable scheduled recording while the transport is stopped. Arm individual tracks with track_update.",
+            json!({"recording_enabled":flag}),
+            &["recording_enabled"][..]
+        ),
+        tool(
+            "scheduler_status",
+            "Read the scheduled recording switch, sample clock, active slots, and take errors.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
             "track_add",
             "Add an audio track and return its ID.",
             json!({}),
@@ -210,6 +228,7 @@ pub fn execute(
         serde_json::from_value(arguments).map_err(|error| error.to_string())
     }
 
+    session.sync_timeline();
     match name {
         "project_status" => {
             let _: Empty = args(arguments)?;
@@ -219,7 +238,15 @@ pub fn execute(
         }
         "project_configure" => {
             let config: Configure = args(arguments)?;
-            session.configure(config.name, config.bpm, config.looping)?;
+            if (config.bpm.is_some() || config.looping.is_some())
+                && session.uses_audio_timeline()
+                && session.is_playing()
+            {
+                require_audio_project(session, root)?;
+            }
+            session
+                .configure(config.name, config.bpm, config.looping)
+                .map_err(|error| error.to_string())?;
             Ok(
                 json!({"name":session.project.metadata.name,"bpm":session.project.bpm,
                 "looping":session.project.timeline.looping}),
@@ -244,6 +271,10 @@ pub fn execute(
         }
         "transport" => {
             let input: Transport = args(arguments)?;
+            if matches!(input.action, Action::Play | Action::Seek) && session.uses_audio_timeline()
+            {
+                require_audio_project(session, root)?;
+            }
             match (input.action, input.tick) {
                 (Action::Play, None) => session.play(),
                 (Action::Pause, None) => session.pause(),
@@ -254,6 +285,7 @@ pub fn execute(
                 }
                 _ => return Err("A tick is only valid for seek".into()),
             }
+            .map_err(|error| error.to_string())?;
             Ok(json!(session.status()))
         }
         "audio_devices" => {
@@ -304,6 +336,24 @@ pub fn execute(
                 .stop_playback()
                 .map_err(|error| error.to_string())?;
             Ok(json!(session.audio.status()))
+        }
+        "scheduler_configure" => {
+            let input: SchedulerConfigure = args(arguments)?;
+            session
+                .configure_scheduler(input.recording_enabled)
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"recording_enabled":session.scheduled_recording}))
+        }
+        "scheduler_status" => {
+            let _: Empty = args(arguments)?;
+            let audio = session.audio.status();
+            Ok(json!({
+                "recording_enabled":session.scheduled_recording,
+                "transport":session.status(),
+                "timeline":audio.timeline,
+                "audio_error":audio.last_error,
+                "take_error":session.last_take_error
+            }))
         }
         "track_add" => {
             let _: Empty = args(arguments)?;

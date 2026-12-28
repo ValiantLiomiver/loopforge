@@ -188,7 +188,7 @@ impl Window {
                         .map(|error| (error.to_string(), true));
                 }
                 match &status.activity {
-                    Activity::Idle => (),
+                    Activity::Idle | Activity::Timeline => (),
                     Activity::Recording {
                         device,
                         sample_rate,

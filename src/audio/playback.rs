@@ -28,6 +28,19 @@ pub(super) struct Decoded {
     pub rate: u32,
 }
 
+impl Decoded {
+    pub fn at_phase(&self, phase: u64, output_rate: u32) -> f32 {
+        let denominator = u64::from(output_rate);
+        let index = (phase / denominator) as usize;
+        let Some(&first) = self.mono.get(index) else {
+            return 0.0;
+        };
+        let next = self.mono.get(index + 1).copied().unwrap_or(first);
+        let fraction = (phase % denominator) as f32 / output_rate as f32;
+        first + (next - first) * fraction
+    }
+}
+
 pub(super) fn decode(path: &Path) -> Result<Decoded> {
     let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
     let mut hint = Hint::new();
@@ -111,18 +124,15 @@ impl Cursor {
         data: &mut [T],
         channels: usize,
     ) -> usize {
-        let denominator = u64::from(self.output_rate);
         let mut written = 0;
         for frame in data.chunks_mut(channels) {
-            let index = (self.phase / denominator) as usize;
-            let value = if let Some(&first) = self.audio.mono.get(index) {
-                let next = self.audio.mono.get(index + 1).copied().unwrap_or(first);
-                let fraction = (self.phase % denominator) as f32 / self.output_rate as f32;
+            let value = if self.done() {
+                0.0
+            } else {
+                let value = self.audio.at_phase(self.phase, self.output_rate);
                 self.phase += u64::from(self.audio.rate);
                 written += 1;
-                first + (next - first) * fraction
-            } else {
-                0.0
+                value
             };
             frame.fill(T::from_sample(value.clamp(-1.0, 1.0 - f32::EPSILON)));
         }

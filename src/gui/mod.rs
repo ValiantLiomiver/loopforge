@@ -6,7 +6,7 @@ use crate::control::Call;
 use brand::{CYAN, ORANGE};
 use eframe::egui::{self, Color32, RichText};
 use loopforge::{
-    audio::{Activity, AudioStatus},
+    audio::{Activity, AudioStatus, TimelinePhase},
     project::SESSION_FILE,
     session::Session,
     timeline::{SlotType, TrackId},
@@ -70,14 +70,19 @@ impl Window {
             ui.separator();
             let playing = self.session.is_playing();
             if ui.button(if playing { "Pause" } else { "Play" }).clicked() {
-                if playing {
-                    self.session.pause();
+                let result = if playing {
+                    self.session.pause()
                 } else {
-                    self.session.play();
-                }
+                    self.session.play()
+                };
+                self.notice = result.err().map(|error| (error.to_string(), true));
             }
             if ui.button("Stop").clicked() {
-                self.session.stop();
+                self.notice = self
+                    .session
+                    .stop()
+                    .err()
+                    .map(|error| (error.to_string(), true));
             }
             self.record_button(ui, audio);
             ui.separator();
@@ -90,8 +95,9 @@ impl Window {
                         .suffix(" BPM"),
                 )
                 .changed()
+                && let Err(error) = self.session.configure(None, Some(bpm), None)
             {
-                let _ = self.session.configure(None, Some(bpm), None);
+                self.notice = Some((error.to_string(), true));
             }
             let meter = self.session.project.time_signature;
             ui.monospace(format!("{}/{}", meter.beats_per_bar, meter.beat_unit))
@@ -107,14 +113,33 @@ impl Window {
             ui.monospace(format!("{} smp", status.sample_frame))
                 .on_hover_text("Sample frames");
             let mut looping = self.session.project.timeline.looping;
-            if ui.checkbox(&mut looping, "Loop").changed() {
-                let _ = self.session.configure(None, None, Some(looping));
+            if ui.checkbox(&mut looping, "Loop").changed()
+                && let Err(error) = self.session.configure(None, None, Some(looping))
+            {
+                self.notice = Some((error.to_string(), true));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (label, color) = match audio.activity {
                     Activity::Idle => ("Audio idle", Color32::LIGHT_GRAY),
                     Activity::Recording { .. } => ("Recording", ORANGE),
                     Activity::Playing { .. } => ("Playing take", CYAN),
+                    Activity::Timeline
+                        if audio
+                            .timeline
+                            .as_ref()
+                            .is_some_and(|timeline| timeline.phase == TimelinePhase::Paused) =>
+                    {
+                        ("Audio paused", Color32::LIGHT_GRAY)
+                    }
+                    Activity::Timeline
+                        if audio
+                            .timeline
+                            .as_ref()
+                            .is_some_and(|timeline| !timeline.recording_slots.is_empty()) =>
+                    {
+                        ("Slot recording", ORANGE)
+                    }
+                    Activity::Timeline => ("Scheduled audio", CYAN),
                 };
                 ui.label(RichText::new(label).small().color(color));
             });
@@ -324,9 +349,12 @@ impl eframe::App for Window {
             }
         }
         let audio_active = self.session.audio.status().activity;
-        if matches!(audio_active, Activity::Recording { .. })
-            && ctx.input(|input| input.viewport().close_requested())
-        {
+        let recording = matches!(audio_active, Activity::Recording { .. })
+            || self
+                .session
+                .scheduler_status()
+                .is_some_and(|timeline| !timeline.recording_slots.is_empty());
+        if recording && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.notice = Some((
                 "Stop recording and save the take before closing.".into(),
@@ -347,7 +375,30 @@ impl eframe::App for Window {
             ui.separator();
             self.project_bar(ui);
             self.slot_bar(ui);
+            ui.horizontal(|ui| {
+                let mut enabled = self.session.scheduled_recording;
+                ui.add_enabled_ui(self.session.status().state == "stopped", |ui| {
+                    if ui
+                        .checkbox(&mut enabled, "Schedule recording")
+                        .on_hover_text(
+                            "Record targets on armed tracks when the transport reaches them",
+                        )
+                        .changed()
+                        && let Err(error) = self.session.configure_scheduler(enabled)
+                    {
+                        self.notice = Some((error.to_string(), true));
+                    }
+                });
+                if let Some(timeline) = &audio.timeline
+                    && timeline.phase != TimelinePhase::Stopped
+                {
+                    ui.monospace(format!("{} Hz", timeline.sample_rate));
+                }
+            });
             self.audio_panel(ui, &audio);
+            if let Some(error) = &self.session.last_take_error {
+                ui.colored_label(ORANGE, error);
+            }
             if let Some((message, error)) = &self.notice {
                 ui.colored_label(if *error { Color32::LIGHT_RED } else { CYAN }, message);
             }

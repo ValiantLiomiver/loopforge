@@ -135,6 +135,8 @@ fn http_and_stdio_bridge_control_the_same_session() {
         call(23, "audio_stop", json!({})),
         call(24, "audio_devices", json!({})),
         call(25, "audio_configure", json!({"input_channel":0})),
+        call(26, "scheduler_configure", json!({"recording_enabled":true})),
+        call(27, "scheduler_status", json!({})),
     ];
     let mut input = String::new();
     for message in messages {
@@ -152,10 +154,10 @@ fn http_and_stdio_bridge_control_the_same_session() {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(results.len(), 25);
+    assert_eq!(results.len(), 27);
     let result = |id: usize| &results[id - 1]["result"];
     assert_eq!(result(1)["protocolVersion"], VERSION);
-    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 17);
     assert_eq!(result(8)["structuredContent"]["state"], "playing");
     assert_eq!(result(9)["structuredContent"]["state"], "paused");
     assert_eq!(result(10)["structuredContent"]["bar"], 2);
@@ -180,6 +182,12 @@ fn http_and_stdio_bridge_control_the_same_session() {
     assert_eq!(result(23)["structuredContent"]["activity"]["state"], "idle");
     assert!(result(24)["structuredContent"]["inputs"].is_array());
     assert!(result(24)["structuredContent"]["outputs"].is_array());
+    assert_eq!(result(26)["structuredContent"]["recording_enabled"], true);
+    assert_eq!(result(27)["structuredContent"]["recording_enabled"], true);
+    assert_eq!(
+        result(27)["structuredContent"]["transport"]["state"],
+        "stopped"
+    );
     assert_eq!(session.project.metadata.name, "MCP take");
     assert_eq!(session.project.tracks[1].name, "Mic");
     assert!(session.project.tracks[1].armed);

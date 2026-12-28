@@ -4,7 +4,7 @@
   <img src="assets/brand/loopforge.png" width="640" alt="Logo Loopforge con simbolo dell’infinito dal ciano all’arancio">
 </p>
 
-Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 2 aggiunge a timeline, progetti e controllo MCP l'acquisizione e la riproduzione audio tramite CPAL.
+Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 3 collega il transport CPAL agli slot programmati. Il motore registra sui target armati, riutilizza le take negli slot compatibili e riproduce gli slot dalla timeline.
 
 ## Avvio
 
@@ -29,7 +29,18 @@ All'avvio trovi una traccia audio e un arrangiamento di 16 battute in 4/4. **+ A
 
 Su macOS consenti l'accesso al microfono quando richiesto. Su Linux il backend CPAL predefinito richiede le librerie di sviluppo ALSA per la compilazione.
 
-La registrazione manuale acquisisce un canale per volta in WAV PCM float a 32 bit. L'ascolto riproduce una take per volta, adatta il sample rate a quello dell'uscita e invia il segnale mono ai canali del dispositivo. L'anteprima carica al massimo 32 milioni di campioni mono, circa 11 minuti a 48 kHz. I comandi **Play** e **Stop** della timeline muovono il transport di anteprima. I comandi della take operano separatamente dal transport, dai controlli mixer e dagli slot.
+La registrazione manuale acquisisce un canale per volta in WAV PCM float a 32 bit. L'ascolto riproduce una take per volta, adatta il sample rate a quello dell'uscita e invia il segnale mono ai canali del dispositivo. L'anteprima carica al massimo 32 milioni di campioni mono, circa 11 minuti a 48 kHz. L'ascolto manuale con **Play take** opera separatamente dal transport, dai controlli mixer e dagli slot.
+
+## Registra e riproduci dalla timeline
+
+1. Salva il progetto. Scegli una traccia e attiva **Arm**.
+2. Crea un **Recording target** di una battuta alla battuta 2 e un **Playback slot** della stessa durata alla battuta 4, sulla stessa traccia.
+3. A transport fermo, attiva **Schedule recording** e premi **Play**. Il motore registra quando raggiunge il target. Alla fine della take la riproduce nello slot programmato e la assegna a tutti i playback slot compatibili della traccia.
+4. Premi **Stop**, poi **Save** per conservare i riferimenti ai WAV. Puoi disattivare **Schedule recording** e premere **Play** per riascoltare l'arrangiamento.
+
+Le tracce armate possono registrare in contemporanea dal canale d'ingresso selezionato. Due slot sono compatibili quando appartengono alla stessa traccia e hanno la stessa durata in tick. L'ultima take completata sostituisce le assegnazioni di quel gruppo. Uno slot già in riproduzione termina la take con cui è partito. Gain, pan, mute e solo si applicano al mix della timeline. Gli arm delle tracce, gli slot e il mixer vengono acquisiti all'avvio dello scheduler.
+
+La pausa conserva il cursore e un'eventuale take in corso. Stop, seek e cambi di BPM o loop scartano le take parziali e conservano quelle completate. Un seek dentro un target salta quel target per il passaggio corrente. Un seek dentro uno slot playback prosegue dall'offset corrispondente. Con il loop, ogni target torna eleggibile una volta per giro. Senza target attivi o clip assegnati, il transport resta un'anteprima silenziosa.
 
 ## Controllo MCP
 
@@ -65,11 +76,15 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `audio_devices` / `audio_status` | Elenco dispositivi, ID, configurazione, attività ed errori dello stream |
 | `audio_configure` | Imposta input, output, sample rate, frame per buffer e canale di acquisizione |
 | `audio_record_start` / `audio_record_stop` | Inizia una take su `track_id` e finalizza il WAV, restituendo `clip_id` |
-| `audio_play` / `audio_stop` | Riproduce il WAV per `clip_id` e interrompe la riproduzione |
+| `audio_play` / `audio_stop` | Ascolta e interrompe una take fuori dal transport |
+| `scheduler_configure` | Attiva o disattiva la registrazione programmata a transport fermo |
+| `scheduler_status` | Legge posizione, frequenza, slot attivi ed errori dello scheduler |
 
 Per esempio, `slot_add` con `{"track_id":1,"start_bar":5,"duration_bars":2,"kind":"recording_target"}` crea un target nelle battute 5 e 6. `project_open` richiede `discard_unsaved: true` per scartare modifiche in corso. `project_save` richiede `overwrite: true` per sostituire una sessione diversa già salvata.
 
 Per registrare via MCP, invoca `project_save` con `{"folder":"Prova.loopforge"}`, poi `audio_record_start` con `{"track_id":1}`. Invoca `audio_record_stop` per ottenere il `clip_id`, salva il progetto e passa l'ID ad `audio_play`. Per impostare l'hardware, usa gli ID restituiti da `audio_devices`. `audio_configure` sostituisce le impostazioni precedenti e usa i valori predefiniti per i campi omessi.
+
+Per programmare una take via MCP, salva il progetto, arma la traccia con `track_update` e crea gli slot con `slot_add`. Invoca `scheduler_configure` con `{"recording_enabled":true}`, poi `transport` con `{"action":"play"}`. Leggi gli slot attivi con `scheduler_status` e le assegnazioni persistibili con `project_status`. Per programmare l'ascolto basta avviare il transport con un clip già assegnato a un playback slot. Usa `transport` con `{"action":"stop"}` prima di salvare.
 
 Il listener usa loopback per impostazione iniziale. Per consentire un altro computer, imposta `LOOPFORGE_CONTROL_BIND` all'indirizzo IP di una specifica interfaccia del server e `LOOPFORGE_CONTROL_TOKEN` a un segreto di almeno 32 caratteri ASCII senza spazi. Passa lo stesso segreto al bridge tramite ambiente, o all'host HTTP tramite `Authorization: Bearer …`. Il trasporto integrato usa HTTP in chiaro e va usato su loopback, su una rete privata protetta o tramite un tunnel cifrato. Il bridge accetta indirizzi IP numerici e usa la forma `[IPv6]:PORT` per IPv6.
 
@@ -86,7 +101,9 @@ I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPF
 - [audio](src/audio/mod.rs) possiede gli stream CPAL su un worker indipendente. Il callback di input deposita campioni in una coda rtrb preallocata. Il worker scrive e finalizza il WAV con hound. Il callback di output legge campioni già decodificati da Symphonia e converte la frequenza senza allocazioni, I/O o lock nel callback. Il motore scarta una take incompleta in caso di disconnessione o saturazione della coda e mostra l'errore.
 - Gli slot mostrano tipo e nome dell'eventuale clip. Forme d'onda, spostamento, duplicazione e rimozione degli slot appartengono ai milestone successivi.
 
-Per il Milestone 3, lo scheduler dovrà consumare il contatore di frame del backend audio e rispettare intervalli semiaperti `[inizio, fine)`. Il piano è avviare la registrazione sul confine iniziale attraversato durante il play, anche per più tracce nello stesso frame. Un seek oltre il confine iniziale salterà la registrazione per quel passaggio. Stop, seek e cambio di tempo interromperanno eventuali take parziali. La pausa congelerà il cursore. Ogni giro di loop potrà riattivare lo stesso target una volta. Una take completata sarà assegnata agli slot playback compatibili per durata sulla stessa traccia.
+Lo [scheduler](src/audio/scheduler.rs) compila gli intervalli musicali in intervalli di frame semiaperti `[inizio, fine)`. Il worker conta i frame in acquisizione quando registra e alimenta un buffer di uscita consumato da CPAL. I callback scambiano solo campioni e indicatori atomici. Una take completata è subito disponibile in memoria, così uno slot adiacente può partire prima che il writer separato finisca di salvare il WAV. Il riferimento del progetto viene aggiornato dopo la pubblicazione del file.
+
+L'ingresso e l'uscita dello scheduler usano la stessa frequenza nominale. L'accodamento d'uscita introduce latenza hardware e applicativa. La deriva fra clock di dispositivi distinti può esaurire o saturare la coda. In entrambi i casi il transport si ferma. Scheduler e anteprima usano buffer di take limitati. L'arrangiamento può precaricare fino a 32 milioni di campioni mono e programmare fino a 32 milioni di frame complessivi di registrazione armata per avvio.
 
 ## Identità visiva
 

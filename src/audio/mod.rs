@@ -1,10 +1,18 @@
+mod arrangement;
 mod device;
 mod playback;
 mod record;
+mod scheduler;
 
+use arrangement::{Arrangement, CompletedTake};
+pub use arrangement::{TimelinePhase, TimelineStatus};
 pub use device::Devices;
 
-use crate::timeline::{AudioClip, ClipId, TrackId};
+use crate::{
+    project::Project,
+    timeline::{AudioClip, ClipId, TrackId},
+    transport::Tick,
+};
 use device::Direction;
 use playback::Playback;
 use record::Recording;
@@ -53,6 +61,7 @@ pub enum Activity {
         device: String,
         sample_rate: u32,
     },
+    Timeline,
     Playing {
         clip_id: ClipId,
         device: String,
@@ -65,12 +74,14 @@ pub struct AudioStatus {
     pub settings: AudioSettings,
     pub activity: Activity,
     pub last_error: Option<String>,
+    pub timeline: Option<TimelineStatus>,
 }
 
 enum Active {
     Idle,
     Recording(Box<Recording>),
     Playing(Playback),
+    Timeline(Box<Arrangement>),
 }
 
 struct Engine {
@@ -91,6 +102,23 @@ impl Engine {
             Active::Idle => return,
             Active::Recording(recording) => recording.drain().map(|()| false),
             Active::Playing(playback) => playback.complete(),
+            Active::Timeline(arrangement) => {
+                let result = arrangement.service();
+                let mut timeline = arrangement.status();
+                if !matches!(result, Ok(false)) {
+                    self.active = Active::Idle;
+                    timeline.phase = TimelinePhase::Stopped;
+                    timeline.recording_slots.clear();
+                    timeline.playback_slots.clear();
+                    let mut status = self.status.lock().unwrap();
+                    status.activity = Activity::Idle;
+                    status.last_error = result.err().map(|error| error.to_string());
+                    status.timeline = Some(timeline);
+                } else {
+                    self.status.lock().unwrap().timeline = Some(timeline);
+                }
+                return;
+            }
         };
         match result {
             Ok(false) => {}
@@ -116,9 +144,12 @@ impl Engine {
     }
 }
 
+type MediaEvents = Arc<Mutex<Vec<std::result::Result<CompletedTake, String>>>>;
+
 pub struct Audio {
     jobs: Option<SyncSender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    media_events: MediaEvents,
     status: Arc<Mutex<AudioStatus>>,
 }
 
@@ -150,6 +181,7 @@ impl Default for Audio {
         Self {
             jobs: Some(jobs),
             worker: Some(worker),
+            media_events: Arc::new(Mutex::new(Vec::new())),
             status,
         }
     }
@@ -182,6 +214,59 @@ impl Audio {
 
     pub fn status(&self) -> AudioStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    pub(crate) fn start_timeline(
+        &self,
+        project: Project,
+        directory: PathBuf,
+        start: Tick,
+        armed: bool,
+    ) -> Result<()> {
+        let events = self.media_events.clone();
+        self.request(move |engine| {
+            engine.require_idle()?;
+            let settings = engine.status.lock().unwrap().settings.clone();
+            let arrangement = Arrangement::new(
+                &engine.host,
+                settings,
+                project,
+                directory,
+                start,
+                armed,
+                events,
+            )?;
+            let timeline = arrangement.status();
+            engine.active = Active::Timeline(Box::new(arrangement));
+            engine.set_activity(Activity::Timeline);
+            engine.status.lock().unwrap().timeline = Some(timeline);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pause_timeline(&self, pause: bool) -> Result<()> {
+        self.request(move |engine| {
+            if let Active::Timeline(arrangement) = &mut engine.active {
+                arrangement.pause(pause);
+                engine.status.lock().unwrap().timeline = Some(arrangement.status());
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn stop_timeline(&self) -> Result<()> {
+        self.request(|engine| {
+            if matches!(engine.active, Active::Timeline(_)) {
+                engine.active = Active::Idle;
+                engine.set_activity(Activity::Idle);
+            }
+            engine.status.lock().unwrap().timeline = None;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn take_events(&self) -> Vec<std::result::Result<CompletedTake, String>> {
+        std::mem::take(&mut *self.media_events.lock().unwrap())
     }
 
     pub fn devices(&self) -> Result<Devices> {
