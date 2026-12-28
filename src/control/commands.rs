@@ -2,7 +2,7 @@ use loopforge::{
     audio::AudioSettings,
     project::SESSION_FILE,
     session::Session,
-    timeline::{ClipId, SlotType, TrackId},
+    timeline::{ClipId, SlotId, SlotType, TrackId},
     transport::Tick,
 };
 use serde::Deserialize;
@@ -70,9 +70,33 @@ struct TrackUpdate {
 #[serde(deny_unknown_fields)]
 struct SlotAdd {
     track_id: TrackId,
-    start_bar: u32,
-    duration_bars: u32,
+    start_bar: Option<u32>,
+    duration_bars: Option<u32>,
+    start_tick: Option<Tick>,
+    duration_ticks: Option<Tick>,
     kind: SlotType,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotMove {
+    slot_id: SlotId,
+    start_tick: Tick,
+    track_id: Option<TrackId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotDuplicate {
+    slot_id: SlotId,
+    start_tick: Option<Tick>,
+    track_id: Option<TrackId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotDelete {
+    slot_id: SlotId,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +128,19 @@ pub(super) fn tools() -> Value {
                             "required":required, "additionalProperties":false}
         })
     };
+    let tick = json!({"type":"integer","minimum":0});
+    let mut slot_add = tool(
+        "slot_add",
+        "Add a recording, playback, or empty slot. Supply 1-based bars or exact ticks (960 per quarter note).",
+        json!({"track_id":positive,"start_bar":positive,"duration_bars":positive,
+            "start_tick":tick,"duration_ticks":positive,
+            "kind":{"enum":["recording_target","playback_slot","empty_slot"]}}),
+        &["track_id", "kind"][..],
+    );
+    slot_add["inputSchema"]["oneOf"] = json!([
+        {"required":["start_bar","duration_bars"],"not":{"anyOf":[{"required":["start_tick"]},{"required":["duration_ticks"]}]}},
+        {"required":["start_tick","duration_ticks"],"not":{"anyOf":[{"required":["start_bar"]},{"required":["duration_bars"]}]}}
+    ]);
     json!([
         tool(
             "project_status",
@@ -208,12 +245,24 @@ pub(super) fn tools() -> Value {
                 "muted":flag,"solo":flag,"armed":flag}),
             &["track_id"][..]
         ),
+        slot_add,
         tool(
-            "slot_add",
-            "Add a recording, playback, or empty slot. Bars are 1-based.",
-            json!({"track_id":positive,"start_bar":positive,"duration_bars":positive,
-                "kind":{"enum":["recording_target","playback_slot","empty_slot"]}}),
-            &["track_id", "start_bar", "duration_bars", "kind"][..]
+            "slot_move",
+            "Move an existing slot to an exact tick. Optionally move it to a different track.",
+            json!({"slot_id":positive,"start_tick":tick,"track_id":positive}),
+            &["slot_id", "start_tick"][..]
+        ),
+        tool(
+            "slot_duplicate",
+            "Duplicate a slot with its clip reference. Defaults to the same track immediately after the source.",
+            json!({"slot_id":positive,"start_tick":tick,"track_id":positive}),
+            &["slot_id"][..]
+        ),
+        tool(
+            "slot_delete",
+            "Remove a slot from the arrangement while preserving project clips and media.",
+            json!({"slot_id":positive}),
+            &["slot_id"][..]
         ),
     ])
 }
@@ -402,18 +451,32 @@ pub fn execute(
         }
         "slot_add" => {
             let input: SlotAdd = args(arguments)?;
-            let start_bar = input
-                .start_bar
-                .checked_sub(1)
-                .ok_or("Start bar must be at least 1")?;
-            let bar_ticks = session.project.time_signature.bar_ticks();
-            let start = Tick(u64::from(start_bar) * bar_ticks);
-            let duration = Tick(u64::from(input.duration_bars) * bar_ticks);
-            let id = session
-                .project
-                .add_slot(input.track_id, start, duration, input.kind)?;
-            session.dirty = true;
+            let (start, duration) = match (input.start_bar, input.duration_bars, input.start_tick, input.duration_ticks) {
+                (Some(bar), Some(duration), None, None) => {
+                    let start = bar.checked_sub(1).ok_or("Start bar must be at least 1")?;
+                    let bar_ticks = session.project.time_signature.bar_ticks();
+                    (Tick(u64::from(start) * bar_ticks), Tick(u64::from(duration) * bar_ticks))
+                }
+                (None, None, Some(start), Some(duration)) => (start, duration),
+                _ => return Err("Supply both start_bar and duration_bars, or both start_tick and duration_ticks".into()),
+            };
+            let id = session.add_slot(input.track_id, start, duration, input.kind)?;
             Ok(json!({"slot_id":id}))
+        }
+        "slot_move" => {
+            let input: SlotMove = args(arguments)?;
+            session.move_slot(input.slot_id, input.track_id, input.start_tick)?;
+            Ok(json!({"slot_id":input.slot_id}))
+        }
+        "slot_duplicate" => {
+            let input: SlotDuplicate = args(arguments)?;
+            let id = session.duplicate_slot(input.slot_id, input.track_id, input.start_tick)?;
+            Ok(json!({"slot_id":id}))
+        }
+        "slot_delete" => {
+            let input: SlotDelete = args(arguments)?;
+            session.delete_slot(input.slot_id)?;
+            Ok(json!({"slot_id":input.slot_id}))
         }
         _ => Err("Unknown tool".into()),
     }

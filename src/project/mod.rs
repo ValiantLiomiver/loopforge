@@ -37,6 +37,8 @@ pub struct Project {
     pub timeline: TimelineSettings,
     pub tracks: Vec<Track>,
     pub clips: Vec<AudioClip>,
+    #[serde(default)]
+    last_slot_id: u64,
 }
 
 impl Default for Project {
@@ -55,6 +57,7 @@ impl Default for Project {
             },
             tracks: vec![Track::new(TrackId(1), "Audio 1".into())],
             clips: Vec::new(),
+            last_slot_id: 0,
         }
     }
 }
@@ -85,32 +88,117 @@ impl Project {
         duration: Tick,
         kind: SlotType,
     ) -> Result<SlotId, &'static str> {
+        self.insert_slot(track_id, start, duration, kind, None)
+    }
+
+    fn insert_slot(
+        &mut self,
+        track_id: TrackId,
+        start: Tick,
+        duration: Tick,
+        kind: SlotType,
+        clip_id: Option<crate::timeline::ClipId>,
+    ) -> Result<SlotId, &'static str> {
         self.validate_span(start, duration)?;
+        let track = self.track_index(track_id)?;
         let id = self
-            .tracks
-            .iter()
-            .flat_map(|track| &track.slots)
-            .map(|slot| slot.id.0)
-            .max()
-            .unwrap_or(0)
+            .max_slot_id()
             .checked_add(1)
             .ok_or("Slot IDs exhausted")?;
-        let track = self
-            .tracks
-            .iter_mut()
-            .find(|track| track.id == track_id)
-            .ok_or("Track does not exist")?;
-        track.slots.push(RecordingSlot {
+        self.tracks[track].slots.push(RecordingSlot {
             id: SlotId(id),
             track_id,
             start,
             duration,
             kind,
-            clip_id: None,
+            clip_id,
             recording_state: RecordingState::Idle,
             playback_state: PlaybackState::Idle,
         });
+        self.last_slot_id = id;
         Ok(SlotId(id))
+    }
+
+    fn max_slot_id(&self) -> u64 {
+        // Old manifests have no counter, so include any IDs already present.
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.slots)
+            .map(|slot| slot.id.0)
+            .max()
+            .unwrap_or(0)
+            .max(self.last_slot_id)
+    }
+
+    fn track_index(&self, id: TrackId) -> Result<usize, &'static str> {
+        self.tracks
+            .iter()
+            .position(|track| track.id == id)
+            .ok_or("Track does not exist")
+    }
+
+    fn slot_index(&self, id: SlotId) -> Result<(usize, usize), &'static str> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .find_map(|(track_index, track)| {
+                track
+                    .slots
+                    .iter()
+                    .position(|slot| slot.id == id)
+                    .map(|slot| (track_index, slot))
+            })
+            .ok_or("Slot does not exist")
+    }
+
+    pub fn slot(&self, id: SlotId) -> Option<&RecordingSlot> {
+        let (track, slot) = self.slot_index(id).ok()?;
+        Some(&self.tracks[track].slots[slot])
+    }
+
+    pub fn move_slot(
+        &mut self,
+        id: SlotId,
+        track: Option<TrackId>,
+        start: Tick,
+    ) -> Result<(), &'static str> {
+        let (source, index) = self.slot_index(id)?;
+        let slot = &self.tracks[source].slots[index];
+        self.validate_span(start, slot.duration)?;
+        let destination = self.track_index(track.unwrap_or(slot.track_id))?;
+        if destination == source {
+            self.tracks[source].slots[index].start = start;
+        } else {
+            let mut slot = self.tracks[source].slots.remove(index);
+            slot.track_id = self.tracks[destination].id;
+            slot.start = start;
+            self.tracks[destination].slots.push(slot);
+        }
+        Ok(())
+    }
+
+    pub fn duplicate_slot(
+        &mut self,
+        id: SlotId,
+        track: Option<TrackId>,
+        start: Option<Tick>,
+    ) -> Result<SlotId, &'static str> {
+        let source = self.slot(id).ok_or("Slot does not exist")?;
+        let start = start.unwrap_or(Tick(source.start.0.saturating_add(source.duration.0)));
+        self.insert_slot(
+            track.unwrap_or(source.track_id),
+            start,
+            source.duration,
+            source.kind,
+            source.clip_id,
+        )
+    }
+
+    pub fn delete_slot(&mut self, id: SlotId) -> Result<(), &'static str> {
+        let (track, slot) = self.slot_index(id)?;
+        self.last_slot_id = self.max_slot_id();
+        self.tracks[track].slots.remove(slot);
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -174,5 +262,68 @@ impl Project {
             return Err("Slot must fit inside the arrangement");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::ClipId;
+
+    #[test]
+    fn moves_and_copies_clips_by_reference_with_stable_slot_ids() {
+        let mut project = Project::default();
+        let other_track = project.add_track().unwrap();
+        let original = project
+            .add_slot(TrackId(1), Tick(10), Tick(480), SlotType::PlaybackSlot)
+            .unwrap();
+        let clip_id = ClipId(1);
+        project.clips.push(AudioClip {
+            id: clip_id,
+            track_id: Some(TrackId(1)),
+            name: "Take".into(),
+            path: "media/take.wav".into(),
+        });
+        project.tracks[0].slots[0].clip_id = Some(clip_id);
+
+        let snapshot = project.clone();
+        assert!(
+            project
+                .move_slot(original, Some(other_track), project.end())
+                .is_err()
+        );
+        assert!(
+            project
+                .move_slot(original, Some(TrackId(900)), Tick(0))
+                .is_err()
+        );
+        assert!(
+            project
+                .duplicate_slot(original, None, Some(project.end()))
+                .is_err()
+        );
+        assert_eq!(project, snapshot);
+
+        let copy = project
+            .duplicate_slot(original, Some(other_track), None)
+            .unwrap();
+        assert_eq!(project.slot(copy).unwrap().start, Tick(490));
+        assert_eq!(project.slot(copy).unwrap().clip_id, Some(clip_id));
+        project
+            .move_slot(original, Some(other_track), Tick(125))
+            .unwrap();
+        assert_eq!(project.slot(original).unwrap().id, original);
+        assert_eq!(project.slot(original).unwrap().track_id, other_track);
+        assert_eq!(project.slot(original).unwrap().start, Tick(125));
+        assert!(project.tracks[0].slots.is_empty());
+
+        project.delete_slot(copy).unwrap();
+        assert!(project.delete_slot(copy).is_err());
+        let serialized = serde_json::to_string(&project).unwrap();
+        let mut project: Project = serde_json::from_str(&serialized).unwrap();
+        let new_id = project.duplicate_slot(original, None, None).unwrap();
+        assert!(new_id.0 > copy.0);
+        assert_eq!(project.clips.len(), 1);
+        project.validate().unwrap();
     }
 }

@@ -3,10 +3,12 @@ mod device;
 mod playback;
 mod record;
 mod scheduler;
+mod waveform;
 
 use arrangement::{Arrangement, CompletedTake};
 pub use arrangement::{TimelinePhase, TimelineStatus};
 pub use device::Devices;
+pub use waveform::Waveform;
 
 use crate::{
     project::Project,

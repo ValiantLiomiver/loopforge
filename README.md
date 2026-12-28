@@ -4,7 +4,7 @@
   <img src="assets/brand/loopforge.png" width="640" alt="Logo Loopforge con simbolo dell’infinito dal ciano all’arancio">
 </p>
 
-Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 3 collega il transport CPAL agli slot programmati. Il motore registra sui target armati, riutilizza le take negli slot compatibili e riproduce gli slot dalla timeline.
+Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 4 completa la timeline con forme d'onda, modifica degli slot e testina sincronizzata al transport CPAL.
 
 ## Avvio
 
@@ -16,9 +16,15 @@ cargo check
 cargo test
 ```
 
-All'avvio trovi una traccia audio e un arrangiamento di 16 battute in 4/4. **+ Audio track** aggiunge una traccia. Per aggiungere uno slot, scegli traccia, tipo, battuta iniziale e durata, quindi premi **Add slot**. Un clic su una corsia imposta traccia e battuta iniziale nel modulo. Un clic sul righello sposta la testina. **Loop** ripete l'intero arrangiamento. Puoi regolare nome, colore, gain, pan, mute, solo e arm per ciascuna traccia.
+All'avvio trovi una traccia audio e un arrangiamento di 16 battute in 4/4. **+ Audio track** aggiunge una traccia. **Save** salva la sessione nella cartella indicata in **Folder** e **Open** carica una sessione esistente. La cartella iniziale è `Untitled.loopforge` sotto la directory di lavoro.
 
-**Save** salva la sessione nella cartella indicata in **Folder**. **Open** carica la sessione da una cartella esistente. Per impostazione iniziale la cartella è `Untitled.loopforge` sotto la directory di lavoro.
+## Modifica la timeline
+
+- Scegli tipo e durata, poi fai doppio clic su una corsia per creare uno slot. Puoi anche impostare traccia e battuta iniziale e premere **Add slot**.
+- Seleziona uno slot con un clic o dal menu **Select slot**. Trascinalo per spostarlo nella stessa corsia o su un'altra traccia. Creazione e trascinamento agganciano la posizione al battito. Tieni premuto **Shift** per posizionare al tick.
+- Per una destinazione precisa, scegli la traccia e il tick accanto a **To**, quindi premi **Move** o **Duplicate**. Senza una destinazione diversa, **Duplicate** posiziona la copia subito dopo lo slot originale. Con il focus su uno slot puoi usare anche **⌘/Ctrl+D** e **Delete**.
+- **Delete** rimuove lo slot dalla timeline e conserva il clip e il file WAV. Spostamenti e copie mantengono il riferimento al clip. Ferma il transport audio programmato prima di modificare gli slot.
+- La forma d'onda dei clip viene letta dal WAV in background. Un clic sul righello sposta la testina, **Follow** segue la riproduzione e **Zoom** regola la scala orizzontale. **Loop** ripete l'intero arrangiamento.
 
 ## Registra e ascolta una take
 
@@ -72,7 +78,10 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `project_open` / `project_save` | Apertura e salvataggio di una cartella progetto |
 | `transport` | Play, pause, stop e seek in tick |
 | `track_add` / `track_update` | Creazione traccia e modifica di nome, colore, gain, pan, mute, solo e arm |
-| `slot_add` | Creazione di recording target, playback slot o empty slot usando battute numerate da 1 |
+| `slot_add` | Creazione per battute numerate da 1 o per tick esatti |
+| `slot_move` | Spostamento di uno slot a un tick, anche su un'altra traccia |
+| `slot_duplicate` | Duplicazione di uno slot con lo stesso riferimento al clip |
+| `slot_delete` | Rimozione dello slot dalla timeline |
 | `audio_devices` / `audio_status` | Elenco dispositivi, ID, configurazione, attività ed errori dello stream |
 | `audio_configure` | Imposta input, output, sample rate, frame per buffer e canale di acquisizione |
 | `audio_record_start` / `audio_record_stop` | Inizia una take su `track_id` e finalizza il WAV, restituendo `clip_id` |
@@ -81,6 +90,16 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `scheduler_status` | Legge posizione, frequenza, slot attivi ed errori dello scheduler |
 
 Per esempio, `slot_add` con `{"track_id":1,"start_bar":5,"duration_bars":2,"kind":"recording_target"}` crea un target nelle battute 5 e 6. `project_open` richiede `discard_unsaved: true` per scartare modifiche in corso. `project_save` richiede `overwrite: true` per sostituire una sessione diversa già salvata.
+
+Per posizioni precise, `slot_add` accetta `start_tick` e `duration_ticks` al posto di `start_bar` e `duration_bars`. Una semiminima vale 960 tick. Esempi di modifica:
+
+| Tool | Argomenti |
+| --- | --- |
+| `slot_move` | `{"slot_id":3,"track_id":2,"start_tick":960}` |
+| `slot_duplicate` | `{"slot_id":3,"start_tick":1920}` |
+| `slot_delete` | `{"slot_id":3}` |
+
+In `slot_move` e `slot_duplicate`, ometti `track_id` per usare la traccia di origine. Se ometti anche `start_tick` in `slot_duplicate`, la copia parte alla fine dell'originale.
 
 Per registrare via MCP, invoca `project_save` con `{"folder":"Prova.loopforge"}`, poi `audio_record_start` con `{"track_id":1}`. Invoca `audio_record_stop` per ottenere il `clip_id`, salva il progetto e passa l'ID ad `audio_play`. Per impostare l'hardware, usa gli ID restituiti da `audio_devices`. `audio_configure` sostituisce le impostazioni precedenti e usa i valori predefiniti per i campi omessi.
 
@@ -99,7 +118,7 @@ I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPF
 - [gui](src/gui/mod.rs) presenta l'arrangiamento e i controlli in eframe. [control](src/control/mod.rs) gestisce la rete su un thread dedicato e consegna le richieste al thread proprietario della sessione tramite un canale limitato. Tutte le modifiche alla sessione avvengono in sequenza sullo stesso thread.
 
 - [audio](src/audio/mod.rs) possiede gli stream CPAL su un worker indipendente. Il callback di input deposita campioni in una coda rtrb preallocata. Il worker scrive e finalizza il WAV con hound. Il callback di output legge campioni già decodificati da Symphonia e converte la frequenza senza allocazioni, I/O o lock nel callback. Il motore scarta una take incompleta in caso di disconnessione o saturazione della coda e mostra l'errore.
-- Gli slot mostrano tipo e nome dell'eventuale clip. Forme d'onda, spostamento, duplicazione e rimozione degli slot appartengono ai milestone successivi.
+- Le [forme d'onda](src/audio/waveform.rs) decodificano i WAV per blocchi e conservano un inviluppo min/max a risoluzione limitata. La GUI richiede la forma d'onda dei clip visibili su un worker separato e riusa il risultato per tutti gli slot che puntano allo stesso clip.
 
 Lo [scheduler](src/audio/scheduler.rs) compila gli intervalli musicali in intervalli di frame semiaperti `[inizio, fine)`. Il worker conta i frame in acquisizione quando registra e alimenta un buffer di uscita consumato da CPAL. I callback scambiano solo campioni e indicatori atomici. Una take completata è subito disponibile in memoria, così uno slot adiacente può partire prima che il writer separato finisca di salvare il WAV. Il riferimento del progetto viene aggiornato dopo la pubblicazione del file.
 

@@ -1,7 +1,7 @@
 use crate::{
     audio::{Activity, Audio, TimelinePhase, TimelineStatus},
     project::{self, Project},
-    timeline::{AudioClip, ClipId, SlotType, TrackId},
+    timeline::{AudioClip, ClipId, SlotId, SlotType, TrackId},
     transport::{PlayState, PreviewClock, SampleClock, Tick, Transport},
 };
 use serde::Serialize;
@@ -28,6 +28,7 @@ pub struct Session {
 pub struct TransportStatus {
     pub state: &'static str,
     pub sample_frame: u64,
+    pub sample_rate: u32,
     pub tick: Tick,
     pub bar: u64,
     pub beat: u64,
@@ -64,18 +65,19 @@ impl Session {
             PlayState::Paused => "paused",
             PlayState::Stopped => "stopped",
         };
-        let (tick, frame, state) =
+        let (tick, frame, rate, state) =
             if let Some(timeline) = audio.timeline.filter(|_| self.timeline_live) {
                 let state = match timeline.phase {
                     TimelinePhase::Playing => PlayState::Playing,
                     TimelinePhase::Paused => PlayState::Paused,
                     TimelinePhase::Stopped => PlayState::Stopped,
                 };
-                (timeline.tick, timeline.frame, state)
+                (timeline.tick, timeline.frame, timeline.sample_rate, state)
             } else {
                 (
                     self.clock().tick_at(self.transport.frame()),
                     self.transport.frame(),
+                    self.project.sample_rate,
                     self.transport.state(),
                 )
             };
@@ -84,6 +86,7 @@ impl Session {
         TransportStatus {
             state: label(state),
             sample_frame: frame,
+            sample_rate: rate,
             tick,
             bar,
             beat,
@@ -103,6 +106,67 @@ impl Session {
             ));
         }
         self.scheduled_recording = recording_enabled;
+        Ok(())
+    }
+
+    pub fn can_edit_slots(&self) -> bool {
+        !self.timeline_live
+    }
+
+    fn check_slot_edit(&mut self) -> Result<(), &'static str> {
+        self.sync_timeline();
+        if self.can_edit_slots() {
+            Ok(())
+        } else {
+            Err("Stop scheduled transport before editing slots")
+        }
+    }
+
+    pub fn add_slot(
+        &mut self,
+        track: TrackId,
+        start: Tick,
+        duration: Tick,
+        kind: SlotType,
+    ) -> Result<SlotId, &'static str> {
+        self.check_slot_edit()?;
+        let id = self.project.add_slot(track, start, duration, kind)?;
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn move_slot(
+        &mut self,
+        id: SlotId,
+        track: Option<TrackId>,
+        start: Tick,
+    ) -> Result<(), &'static str> {
+        self.check_slot_edit()?;
+        let slot = self.project.slot(id).ok_or("Slot does not exist")?;
+        if slot.start == start && track.is_none_or(|track| track == slot.track_id) {
+            return Ok(());
+        }
+        self.project.move_slot(id, track, start)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn duplicate_slot(
+        &mut self,
+        id: SlotId,
+        track: Option<TrackId>,
+        start: Option<Tick>,
+    ) -> Result<SlotId, &'static str> {
+        self.check_slot_edit()?;
+        let copy = self.project.duplicate_slot(id, track, start)?;
+        self.dirty = true;
+        Ok(copy)
+    }
+
+    pub fn delete_slot(&mut self, id: SlotId) -> Result<(), &'static str> {
+        self.check_slot_edit()?;
+        self.project.delete_slot(id)?;
+        self.dirty = true;
         Ok(())
     }
 

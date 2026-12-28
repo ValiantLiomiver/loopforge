@@ -42,6 +42,18 @@ impl Decoded {
 }
 
 pub(super) fn decode(path: &Path) -> Result<Decoded> {
+    let mut mono = Vec::new();
+    let rate = read_mono(path, |sample| {
+        if mono.len() == MAX_SAMPLES {
+            return Err("This take exceeds the preview buffer limit".into());
+        }
+        mono.push(sample);
+        Ok(())
+    })?;
+    Ok(Decoded { mono, rate })
+}
+
+pub(super) fn read_mono(path: &Path, mut on_sample: impl FnMut(f32) -> Result<()>) -> Result<u32> {
     let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("wav");
@@ -65,7 +77,7 @@ pub(super) fn decode(path: &Path) -> Result<Decoded> {
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let mut buffer: Option<SampleBuffer<f32>> = None;
-    let mut mono = Vec::new();
+    let mut has_samples = false;
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
@@ -81,9 +93,6 @@ pub(super) fn decode(path: &Path) -> Result<Decoded> {
         if spec.rate != rate || channels == 0 {
             return Err("Unsupported WAV audio configuration".into());
         }
-        if mono.len().saturating_add(decoded.frames()) > MAX_SAMPLES {
-            return Err("This take exceeds the preview buffer limit".into());
-        }
         let needed = decoded.capacity() * channels;
         if buffer
             .as_ref()
@@ -93,19 +102,21 @@ pub(super) fn decode(path: &Path) -> Result<Decoded> {
         }
         let buffer = buffer.as_mut().expect("allocated sample buffer");
         buffer.copy_interleaved_ref(decoded);
-        mono.extend(buffer.samples().chunks_exact(channels).map(|frame| {
+        for frame in buffer.samples().chunks_exact(channels) {
             let value = frame.iter().map(|value| f64::from(*value)).sum::<f64>() / channels as f64;
-            if value.is_finite() {
+            let sample = if value.is_finite() {
                 value.clamp(-1.0, 1.0) as f32
             } else {
                 0.0
-            }
-        }));
+            };
+            on_sample(sample)?;
+            has_samples = true;
+        }
     }
-    if mono.is_empty() {
+    if !has_samples {
         return Err("The WAV contains no audio samples".into());
     }
-    Ok(Decoded { mono, rate })
+    Ok(rate)
 }
 
 struct Cursor {

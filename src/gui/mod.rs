@@ -1,6 +1,7 @@
 mod arrangement;
 mod audio;
 pub mod brand;
+mod waveforms;
 
 use crate::control::Call;
 use brand::{CYAN, ORANGE};
@@ -31,6 +32,7 @@ pub struct Window {
     slot_start: u32,
     slot_bars: u32,
     slot_kind: SlotType,
+    editor: arrangement::Editor,
 }
 
 impl Window {
@@ -61,6 +63,7 @@ impl Window {
             slot_start: 1,
             slot_bars: 1,
             slot_kind: SlotType::RecordingTarget,
+            editor: arrangement::Editor::new(ctx.clone()),
         }
     }
 
@@ -188,6 +191,7 @@ impl Window {
         self.track = self.session.project.tracks.first().map(|track| track.id);
         self.slot_start = 1;
         self.slot_bars = 1;
+        self.editor.reset();
     }
 
     fn project_bar(&mut self, ui: &mut egui::Ui) {
@@ -262,31 +266,18 @@ impl Window {
             ui.label("Start bar");
             let bars = self.session.project.timeline.bars;
             ui.add(egui::DragValue::new(&mut self.slot_start).range(1..=bars));
-            ui.label("Length");
-            ui.add(
-                egui::DragValue::new(&mut self.slot_bars)
-                    .range(1..=bars)
-                    .suffix(" bars"),
-            );
+            ui.label("Length (bars)");
+            ui.add(egui::DragValue::new(&mut self.slot_bars).range(1..=bars));
             if ui
-                .add_enabled(self.track.is_some(), egui::Button::new("Add slot"))
+                .add_enabled(
+                    self.track.is_some() && self.session.can_edit_slots(),
+                    egui::Button::new("Add slot"),
+                )
                 .clicked()
                 && let Some(track) = self.track
             {
                 let bar = self.session.project.time_signature.bar_ticks();
-                let start = Tick(u64::from(self.slot_start - 1) * bar);
-                let duration = Tick(u64::from(self.slot_bars) * bar);
-                match self
-                    .session
-                    .project
-                    .add_slot(track, start, duration, self.slot_kind)
-                {
-                    Ok(_) => {
-                        self.notice = None;
-                        self.session.dirty = true;
-                    }
-                    Err(message) => self.notice = Some((message.into(), true)),
-                }
+                self.create_slot(track, Tick(u64::from(self.slot_start - 1) * bar));
             }
         });
     }
@@ -375,6 +366,7 @@ impl eframe::App for Window {
             ui.separator();
             self.project_bar(ui);
             self.slot_bar(ui);
+            self.arrangement_toolbar(ui);
             ui.horizontal(|ui| {
                 let mut enabled = self.session.scheduled_recording;
                 ui.add_enabled_ui(self.session.status().state == "stopped", |ui| {

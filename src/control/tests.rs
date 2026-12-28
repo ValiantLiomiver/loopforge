@@ -137,6 +137,29 @@ fn http_and_stdio_bridge_control_the_same_session() {
         call(25, "audio_configure", json!({"input_channel":0})),
         call(26, "scheduler_configure", json!({"recording_enabled":true})),
         call(27, "scheduler_status", json!({})),
+        call(
+            28,
+            "slot_add",
+            json!({"track_id":1,"start_tick":20,"duration_ticks":400,"kind":"empty_slot"}),
+        ),
+        call(
+            29,
+            "slot_move",
+            json!({"slot_id":3,"track_id":2,"start_tick":400}),
+        ),
+        call(30, "slot_duplicate", json!({"slot_id":3})),
+        call(31, "slot_move", json!({"slot_id":4,"start_tick":61439})),
+        call(32, "slot_delete", json!({"slot_id":4})),
+        call(33, "slot_duplicate", json!({"slot_id":3,"start_tick":900})),
+        call(
+            34,
+            "slot_add",
+            json!({"track_id":1,"start_bar":1,"duration_ticks":400,"kind":"empty_slot"}),
+        ),
+        call(35, "project_status", json!({})),
+        call(36, "project_save", json!({"folder":"Test.loopforge"})),
+        call(37, "project_open", json!({"folder":"Test.loopforge"})),
+        call(38, "project_status", json!({})),
     ];
     let mut input = String::new();
     for message in messages {
@@ -154,10 +177,10 @@ fn http_and_stdio_bridge_control_the_same_session() {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(results.len(), 27);
+    assert_eq!(results.len(), 38);
     let result = |id: usize| &results[id - 1]["result"];
     assert_eq!(result(1)["protocolVersion"], VERSION);
-    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 20);
     assert_eq!(result(8)["structuredContent"]["state"], "playing");
     assert_eq!(result(9)["structuredContent"]["state"], "paused");
     assert_eq!(result(10)["structuredContent"]["bar"], 2);
@@ -187,6 +210,22 @@ fn http_and_stdio_bridge_control_the_same_session() {
     assert_eq!(
         result(27)["structuredContent"]["transport"]["state"],
         "stopped"
+    );
+    for (response, id) in [(28, 3), (29, 3), (30, 4), (32, 4), (33, 5)] {
+        assert_eq!(result(response)["structuredContent"]["slot_id"], id);
+    }
+    assert_eq!(result(31)["isError"], true);
+    assert_eq!(result(34)["isError"], true);
+    let slots = &result(38)["structuredContent"]["project"]["tracks"][1]["slots"];
+    assert_eq!(slots.as_array().unwrap().len(), 4);
+    assert_eq!(slots[2]["id"], 3);
+    assert_eq!(slots[2]["start"], 400);
+    assert_eq!(slots[2]["track_id"], 2);
+    assert_eq!(slots[3]["id"], 5);
+    assert_eq!(slots[3]["start"], 900);
+    assert_eq!(
+        result(35)["structuredContent"]["project"],
+        result(38)["structuredContent"]["project"]
     );
     assert_eq!(session.project.metadata.name, "MCP take");
     assert_eq!(session.project.tracks[1].name, "Mic");
