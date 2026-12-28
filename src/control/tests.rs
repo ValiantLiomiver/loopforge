@@ -160,6 +160,25 @@ fn http_and_stdio_bridge_control_the_same_session() {
         call(36, "project_save", json!({"folder":"Test.loopforge"})),
         call(37, "project_open", json!({"folder":"Test.loopforge"})),
         call(38, "project_status", json!({})),
+        call(39, "project_check", json!({"folder":"Test.loopforge"})),
+        call(40, "audio_master", json!({"gain_db":-9.0})),
+        call(41, "audio_master", json!({"gain_db":500})),
+        call(42, "audio_diagnostics", json!({})),
+        call(43, "project_save", json!({"folder":"Test.loopforge"})),
+        call(44, "audio_master", json!({"gain_db":-6.0})),
+        call(45, "project_recover", json!({"folder":"Test.loopforge"})),
+        call(
+            46,
+            "project_recover",
+            json!({"folder":"Test.loopforge","discard_unsaved":true}),
+        ),
+        call(47, "audio_diagnostics", json!({})),
+        call(48, "project_check", json!({"folder":"Test.loopforge"})),
+        call(
+            49,
+            "project_open",
+            json!({"folder":"Test.loopforge","discard_unsaved":true}),
+        ),
     ];
     let mut input = String::new();
     for message in messages {
@@ -177,10 +196,10 @@ fn http_and_stdio_bridge_control_the_same_session() {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(results.len(), 38);
+    assert_eq!(results.len(), 49);
     let result = |id: usize| &results[id - 1]["result"];
     assert_eq!(result(1)["protocolVersion"], VERSION);
-    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 24);
     assert_eq!(result(8)["structuredContent"]["state"], "playing");
     assert_eq!(result(9)["structuredContent"]["state"], "paused");
     assert_eq!(result(10)["structuredContent"]["bar"], 2);
@@ -227,6 +246,26 @@ fn http_and_stdio_bridge_control_the_same_session() {
         result(35)["structuredContent"]["project"],
         result(38)["structuredContent"]["project"]
     );
+    assert_eq!(result(39)["structuredContent"]["primary"]["state"], "valid");
+    assert_eq!(
+        result(39)["structuredContent"]["previous"]["state"],
+        "valid"
+    );
+    assert_eq!(result(40)["structuredContent"]["gain_db"], -9.0);
+    assert_eq!(result(41)["isError"], true);
+    assert_eq!(result(42)["structuredContent"]["master_gain_db"], -9.0);
+    assert_eq!(
+        result(42)["structuredContent"]["counters"]["output_frames"],
+        0
+    );
+    assert_eq!(result(45)["isError"], true);
+    assert_eq!(result(46)["structuredContent"]["unsaved"], true);
+    assert_eq!(result(47)["structuredContent"]["master_gain_db"], 0.0);
+    assert_eq!(
+        result(48)["structuredContent"]["previous"]["state"],
+        "valid"
+    );
+    assert_eq!(session.project.master_gain_db, -9.0);
     assert_eq!(session.project.metadata.name, "MCP take");
     assert_eq!(session.project.tracks[1].name, "Mic");
     assert!(session.project.tracks[1].armed);

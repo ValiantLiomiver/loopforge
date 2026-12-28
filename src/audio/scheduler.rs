@@ -1,4 +1,4 @@
-use super::{Result, playback::Decoded};
+use super::{Result, dsp::Stereo, playback::Decoded};
 use crate::{
     project::Project,
     timeline::{ClipId, SlotId, SlotType, TrackId},
@@ -7,7 +7,6 @@ use crate::{
 use std::{collections::HashMap, sync::Arc};
 
 const MAX_CAPTURE_FRAMES: u64 = 32_000_000;
-pub(super) type Stereo = [f32; 2];
 
 struct Target {
     id: SlotId,
@@ -161,18 +160,28 @@ impl Scheduler {
         !self.targets.is_empty()
     }
 
-    pub fn recording_slots(&self) -> Vec<SlotId> {
+    pub fn recording_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
         self.captures
             .iter()
             .map(|capture| self.targets[capture.target].id)
-            .collect()
     }
 
-    pub fn playback_slots(&self) -> Vec<SlotId> {
+    pub fn playback_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
         self.voices
             .iter()
             .map(|voice| self.placements[voice.placement].id)
-            .collect()
+    }
+
+    pub fn end_frame(&self) -> u64 {
+        self.end
+    }
+
+    pub fn remaining_frames(&self) -> u64 {
+        if self.looping {
+            u64::MAX
+        } else {
+            self.end - self.position
+        }
     }
 
     pub fn frame(&mut self, input: f32, completed: &mut Vec<Take>) -> Stereo {

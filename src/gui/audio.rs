@@ -4,7 +4,7 @@ use super::{
 };
 use eframe::egui::{self, RichText};
 use loopforge::{
-    audio::{Activity, AudioSettings, AudioStatus, Devices},
+    audio::{Activity, AudioSettings, AudioStatus, Devices, MAX_MASTER_DB, MIN_MASTER_DB},
     timeline::ClipId,
 };
 
@@ -133,6 +133,37 @@ impl Window {
                         });
                     }
                 });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Master");
+                let mut gain_db = self.session.project.master_gain_db;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut gain_db)
+                            .range(MIN_MASTER_DB..=MAX_MASTER_DB)
+                            .speed(0.25)
+                            .fixed_decimals(1)
+                            .suffix(" dB"),
+                    )
+                    .changed()
+                    && let Err(error) = self.session.configure_master(gain_db)
+                {
+                    self.notice = Some((error.to_string(), true));
+                }
+                let diagnostics = self.session.audio.diagnostics();
+                let peak = diagnostics.output_peak;
+                let label = if peak > 0.0 {
+                    format!("{:+.1} dBFS", 20.0 * peak.log10())
+                } else {
+                    "−∞ dBFS".into()
+                };
+                ui.add(
+                    egui::ProgressBar::new(peak.min(1.0))
+                        .desired_width(140.0)
+                        .text(label)
+                        .fill(if peak > 1.0 { ORANGE } else { CYAN }),
+                )
+                .on_hover_text("Output peak before clipping");
             });
             ui.horizontal(|ui| {
                 let clips = &self.session.project.clips;

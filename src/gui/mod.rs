@@ -17,6 +17,7 @@ use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 
 enum FileAction {
     Open,
+    Recover,
     Save,
 }
 
@@ -156,7 +157,7 @@ impl Window {
         }
         let directory = PathBuf::from(&self.path);
         let confirm = match action {
-            FileAction::Open => self.session.dirty,
+            FileAction::Open | FileAction::Recover => self.session.dirty,
             FileAction::Save => {
                 directory.join(SESSION_FILE).exists()
                     && !self.session.is_saved_directory(&directory)
@@ -179,6 +180,11 @@ impl Window {
                 self.reset_slot_selection();
                 self.audio.clip = None;
                 "Project opened"
+            }),
+            FileAction::Recover => self.session.recover(&directory, confirmed).map(|()| {
+                self.reset_slot_selection();
+                self.audio.clip = None;
+                "Previous save loaded. Save to make it the current project."
             }),
         };
         self.notice = Some(match result {
@@ -216,6 +222,13 @@ impl Window {
             );
             if ui.button("Open").clicked() {
                 self.request_file_action(FileAction::Open);
+            }
+            if ui
+                .button("Recover")
+                .on_hover_text("Load the previous valid save")
+                .clicked()
+            {
+                self.request_file_action(FileAction::Recover);
             }
             if ui.button("Save").clicked() {
                 self.request_file_action(FileAction::Save);
@@ -291,6 +304,10 @@ impl Window {
                 "Opening a project will discard unsaved changes.",
                 "Discard and open",
             ),
+            FileAction::Recover => (
+                "Loading the previous save will discard unsaved changes.",
+                "Discard and recover",
+            ),
             FileAction::Save => (
                 "This folder already contains a saved session.",
                 "Replace session",
@@ -321,7 +338,7 @@ impl eframe::App for Window {
             .as_ref()
             .and_then(|remote| remote.try_recv().ok())
         {
-            let opened = call.name == "project_open";
+            let opened = matches!(call.name.as_str(), "project_open" | "project_recover");
             let file_action = opened || call.name == "project_save";
             let audio_config = call.name == "audio_configure";
             let succeeded = call.run(&mut self.session);

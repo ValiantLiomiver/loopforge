@@ -1,3 +1,4 @@
+use super::dsp::{Master, StreamFault, Watchdog};
 use super::{
     Result,
     device::{INIT_TIMEOUT, pcm},
@@ -76,8 +77,10 @@ impl Drop for TakeFile {
 pub(super) struct Recording {
     stream: Option<cpal::Stream>,
     samples: Consumer<f32>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<StreamFault>,
     overflow: Arc<AtomicBool>,
+    master: Arc<Master>,
+    watchdog: Watchdog,
     take: TakeFile,
     pub clip: AudioClip,
 }
@@ -90,13 +93,14 @@ impl Recording {
         channel: u16,
         directory: &Path,
         clip: AudioClip,
+        master: Arc<Master>,
     ) -> Result<Self> {
         if channel == 0 || channel > config.channels {
             return Err(format!("The selected input has {} channels", config.channels).into());
         }
         let take = TakeFile::new(directory.join(&clip.path), config.sample_rate)?;
         let (producer, samples) = RingBuffer::new(config.sample_rate as usize * 2);
-        let failed = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(StreamFault::default());
         let overflow = Arc::new(AtomicBool::new(false));
         let stream = pcm!(
             format,
@@ -106,7 +110,8 @@ impl Recording {
             channel,
             producer,
             failed.clone(),
-            overflow.clone()
+            overflow.clone(),
+            master.clone()
         )?;
         stream.play()?;
         Ok(Self {
@@ -114,17 +119,26 @@ impl Recording {
             samples,
             failed,
             overflow,
+            watchdog: Watchdog::new(master.input_frames.load(Ordering::Relaxed)),
+            master,
             take,
             clip,
         })
     }
 
     pub fn drain(&mut self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err("Audio input stream failed or disconnected".into());
+        if let Some(message) = self.failed.message() {
+            return Err(format!("Audio input: {message}").into());
         }
         if self.overflow.load(Ordering::Acquire) {
             return Err("Recording stopped because the disk worker fell behind audio input".into());
+        }
+        if self.stream.is_some()
+            && self
+                .watchdog
+                .stalled(self.master.input_frames.load(Ordering::Relaxed))
+        {
+            return Err("Audio input stopped delivering frames".into());
         }
         let writer = self.take.writer.as_mut().expect("open take");
         let pending = self.samples.slots();
@@ -132,10 +146,16 @@ impl Recording {
         if pending > MAX_WAV_FRAMES.saturating_sub(writer.len() as usize) {
             return Err("Recording exceeded the WAV file size limit".into());
         }
-        for _ in 0..pending {
-            if let Ok(sample) = self.samples.pop() {
+        if pending > 0 {
+            let chunk = self
+                .samples
+                .read_chunk(pending)
+                .expect("reserved input samples");
+            let (first, second) = chunk.as_slices();
+            for &sample in first.iter().chain(second) {
                 writer.write_sample(sample)?;
             }
+            chunk.commit_all();
         }
         Ok(())
     }
@@ -153,39 +173,63 @@ fn input<T: SizedSample>(
     config: cpal::StreamConfig,
     channel: u16,
     mut producer: Producer<f32>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<StreamFault>,
     overflow: Arc<AtomicBool>,
+    master: Arc<Master>,
 ) -> Result<cpal::Stream>
 where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
     let channel = usize::from(channel - 1);
+    let input_master = master.clone();
     Ok(device.build_input_stream(
         config,
-        move |data: &[T], _| capture(data, channels, channel, &mut producer, &overflow),
-        move |_| failed.store(true, Ordering::Release),
+        move |data: &[T], _| {
+            capture(
+                data,
+                channels,
+                channel,
+                &mut producer,
+                &overflow,
+                &input_master,
+            )
+        },
+        move |error| failed.report(error.kind(), &master),
         INIT_TIMEOUT,
     )?)
 }
 
-fn capture<T: Copy + Sample>(
+pub(super) fn capture<T: Copy + Sample>(
     data: &[T],
     channels: usize,
     channel: usize,
     producer: &mut Producer<f32>,
     overflow: &AtomicBool,
+    master: &Master,
 ) where
     f32: FromSample<T>,
 {
     if overflow.load(Ordering::Relaxed) {
         return;
     }
-    for frame in data.chunks_exact(channels) {
-        if producer.push(frame[channel].to_sample::<f32>()).is_err() {
-            overflow.store(true, Ordering::Release);
-            break;
-        }
+    let frames = data.len() / channels;
+    let available = producer.slots().min(frames);
+    if available > 0 {
+        let chunk = producer
+            .write_chunk_uninit(available)
+            .expect("reserved input buffer space");
+        chunk.fill_from_iter(
+            data.chunks_exact(channels)
+                .map(|frame| frame[channel].to_sample::<f32>()),
+        );
+        master
+            .input_frames
+            .fetch_add(available as u64, Ordering::Relaxed);
+    }
+    if available < frames {
+        master.input_overruns.fetch_add(1, Ordering::Relaxed);
+        overflow.store(true, Ordering::Release);
     }
 }
 
@@ -198,7 +242,15 @@ mod tests {
     fn captures_the_selected_channel_and_publishes_a_valid_wav() {
         let (mut producer, mut samples) = RingBuffer::new(3);
         let overflow = AtomicBool::new(false);
-        capture(&[0.0, 0.25, 0.0, -0.5], 2, 1, &mut producer, &overflow);
+        let master = Master::default();
+        capture(
+            &[0.0, 0.25, 0.0, -0.5],
+            2,
+            1,
+            &mut producer,
+            &overflow,
+            &master,
+        );
         assert!(!overflow.load(Ordering::Relaxed));
         let path = std::env::temp_dir().join(format!(
             "loopforge-capture-{}-{}.wav",
@@ -218,7 +270,7 @@ mod tests {
         assert_eq!(decoded.rate, 48_000);
         assert_eq!(decoded.mono, [0.25, -0.5]);
 
-        capture(&[0.0; 8], 2, 0, &mut producer, &overflow);
+        capture(&[0.0; 8], 2, 0, &mut producer, &overflow, &master);
         assert!(overflow.load(Ordering::Relaxed));
     }
 }

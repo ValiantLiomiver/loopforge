@@ -2,9 +2,10 @@ mod storage;
 
 pub(crate) use storage::{media_path, save_with_media};
 
-pub use storage::{SESSION_FILE, load, save, save_to};
+pub use storage::{PREVIOUS_FILE, SESSION_FILE, check, load, load_previous, save, save_to};
 
 use crate::{
+    audio::{MAX_MASTER_DB, MIN_MASTER_DB},
     timeline::{
         AudioClip, PlaybackState, RecordingSlot, RecordingState, SlotId, SlotType, Track, TrackId,
     },
@@ -34,6 +35,8 @@ pub struct Project {
     pub bpm: u32,
     pub time_signature: TimeSignature,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub master_gain_db: f32,
     pub timeline: TimelineSettings,
     pub tracks: Vec<Track>,
     pub clips: Vec<AudioClip>,
@@ -51,6 +54,7 @@ impl Default for Project {
             bpm: 120,
             time_signature: TimeSignature::default(),
             sample_rate: 48_000,
+            master_gain_db: 0.0,
             timeline: TimelineSettings {
                 bars: 16,
                 looping: false,
@@ -207,6 +211,9 @@ impl Project {
         }
         if SampleClock::new(self.bpm, self.sample_rate).is_none() {
             return Err("BPM or sample rate is out of range");
+        }
+        if !(MIN_MASTER_DB..=MAX_MASTER_DB).contains(&self.master_gain_db) {
+            return Err("Master gain is out of range");
         }
         if !self.time_signature.is_valid() || !(1..=MAX_BARS).contains(&self.timeline.bars) {
             return Err("Invalid time signature or arrangement length");

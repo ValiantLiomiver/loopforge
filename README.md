@@ -4,7 +4,7 @@
   <img src="assets/brand/loopforge.png" width="640" alt="Logo Loopforge con simbolo dell’infinito dal ciano all’arancio">
 </p>
 
-Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 4 completa la timeline con forme d'onda, modifica degli slot e testina sincronizzata al transport CPAL.
+Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 5 aggiunge recupero dei progetti, diagnostica audio e uno stadio master condiviso. I callback CPAL trasferiscono i campioni in blocchi.
 
 ## Avvio
 
@@ -17,6 +17,12 @@ cargo test
 ```
 
 All'avvio trovi una traccia audio e un arrangiamento di 16 battute in 4/4. **+ Audio track** aggiunge una traccia. **Save** salva la sessione nella cartella indicata in **Folder** e **Open** carica una sessione esistente. La cartella iniziale è `Untitled.loopforge` sotto la directory di lavoro.
+
+## Recupera un progetto
+
+Quando sostituisce un manifest valido, **Save** conserva la versione precedente in `session.previous.json`. Il salvataggio prende un lock sulla cartella del progetto, sincronizza il nuovo manifest e lo pubblica con un'operazione atomica. Se il file principale è danneggiato, il salvataggio conserva la copia precedente già disponibile.
+
+Indica la cartella in **Folder** e premi **Recover** per caricare la copia precedente come sessione da salvare. Puoi controllarla in timeline e poi premere **Save** per renderla la versione corrente. La copia precedente è un manifest con riferimenti agli stessi file sotto `media/`.
 
 ## Modifica la timeline
 
@@ -32,6 +38,8 @@ All'avvio trovi una traccia audio e un arrangiamento di 16 battute in 4/4. **+ A
 2. Apri **Audio devices and takes**. Seleziona input e output o mantieni i dispositivi predefiniti. **Input ch** sceglie il canale da registrare, numerato da 1. **Rate** e **Buffer** sostituiscono i valori del dispositivo quando abilitati. Premi **Apply** per applicare le impostazioni.
 3. Scegli una traccia dal selettore sopra la timeline e premi **Record**. Premi **Stop rec** per finalizzare la take e aggiungerla ai clip del progetto. Salva il progetto per conservare il riferimento alla take alla prossima apertura.
 4. Seleziona la take in **Audio devices and takes** e premi **Play take**. **Stop take** interrompe l'ascolto.
+
+In **Audio devices and takes**, il controllo **Master** regola l'uscita della timeline e l'ascolto delle take, anche durante la riproduzione. Il meter indica il picco prima del clipping. Il gain è salvato nel progetto.
 
 Su macOS consenti l'accesso al microfono quando richiesto. Su Linux il backend CPAL predefinito richiede le librerie di sviluppo ALSA per la compilazione.
 
@@ -76,6 +84,7 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `project_status` | Stato del progetto, tracce, slot, BPM, metrica, sample rate e posizione del transport |
 | `project_configure` | Nome del progetto, BPM e loop |
 | `project_open` / `project_save` | Apertura e salvataggio di una cartella progetto |
+| `project_check` / `project_recover` | Verifica dei due manifest e dei percorsi media, caricamento della copia precedente |
 | `transport` | Play, pause, stop e seek in tick |
 | `track_add` / `track_update` | Creazione traccia e modifica di nome, colore, gain, pan, mute, solo e arm |
 | `slot_add` | Creazione per battute numerate da 1 o per tick esatti |
@@ -83,6 +92,7 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `slot_duplicate` | Duplicazione di uno slot con lo stesso riferimento al clip |
 | `slot_delete` | Rimozione dello slot dalla timeline |
 | `audio_devices` / `audio_status` | Elenco dispositivi, ID, configurazione, attività ed errori dello stream |
+| `audio_master` / `audio_diagnostics` | Gain master, picco, frame elaborati, clipping, problemi di coda ed errori del backend |
 | `audio_configure` | Imposta input, output, sample rate, frame per buffer e canale di acquisizione |
 | `audio_record_start` / `audio_record_stop` | Inizia una take su `track_id` e finalizza il WAV, restituendo `clip_id` |
 | `audio_play` / `audio_stop` | Ascolta e interrompe una take fuori dal transport |
@@ -101,6 +111,10 @@ Per posizioni precise, `slot_add` accetta `start_tick` e `duration_ticks` al pos
 
 In `slot_move` e `slot_duplicate`, ometti `track_id` per usare la traccia di origine. Se ometti anche `start_tick` in `slot_duplicate`, la copia parte alla fine dell'originale.
 
+Per controllare un salvataggio, chiama `project_check` con `{"folder":"Prova.loopforge"}`. Il risultato distingue manifest valido, assente o illeggibile e riporta i percorsi dei media indisponibili. Usa `project_recover` con lo stesso argomento per caricare la versione precedente, poi `project_save` per pubblicarla. Come per `project_open`, `discard_unsaved: true` autorizza lo scarto delle modifiche correnti.
+
+Per abbassare il master, chiama `audio_master` con `{"gain_db":-6}`. `audio_diagnostics` restituisce il picco e i contatori cumulativi dall'avvio dell'app. Il picco torna a zero quando lo stream di uscita si ferma.
+
 Per registrare via MCP, invoca `project_save` con `{"folder":"Prova.loopforge"}`, poi `audio_record_start` con `{"track_id":1}`. Invoca `audio_record_stop` per ottenere il `clip_id`, salva il progetto e passa l'ID ad `audio_play`. Per impostare l'hardware, usa gli ID restituiti da `audio_devices`. `audio_configure` sostituisce le impostazioni precedenti e usa i valori predefiniti per i campi omessi.
 
 Per programmare una take via MCP, salva il progetto, arma la traccia con `track_update` e crea gli slot con `slot_add`. Invoca `scheduler_configure` con `{"recording_enabled":true}`, poi `transport` con `{"action":"play"}`. Leggi gli slot attivi con `scheduler_status` e le assegnazioni persistibili con `project_status`. Per programmare l'ascolto basta avviare il transport con un clip già assegnato a un playback slot. Usa `transport` con `{"action":"stop"}` prima di salvare.
@@ -113,7 +127,7 @@ I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPF
 
 - [transport](src/transport/mod.rs) converte posizioni musicali in frame con aritmetica intera. Una semiminima vale 960 tick. La conversione arrotonda al primo frame a partire dal confine musicale. La durata di uno slot deriva dalla differenza fra i suoi due confini convertiti.
 - [timeline](src/timeline/mod.rs) definisce tracce, slot e riferimenti ai clip. Ogni slot appartiene a una traccia e ha un tipo, una posizione e una durata indipendenti. Gli stati operativi di registrazione e riproduzione ripartono da inattivo a ogni apertura.
-- [project](src/project/mod.rs) valida il formato JSON versionato. Ogni cartella contiene `session.json` e `media/`. I salvataggi scrivono un file temporaneo prima di pubblicare il nuovo manifest. I file audio vengono referenziati con percorsi relativi sotto `media/`.
+- [project](src/project/mod.rs) valida il formato JSON versionato. Ogni cartella contiene `session.json` e `media/`. I salvataggi e i salvataggi con copia dei media serializzano le scritture sulla cartella e conservano un manifest precedente valido. I file audio vengono referenziati con percorsi relativi sotto `media/`.
 - [session](src/session.rs) è lo stato applicativo usato dalla GUI e dai tool. Il transport di anteprima deriva i frame dal tempo monotono trascorso e conserva il resto della conversione fra aggiornamenti.
 - [gui](src/gui/mod.rs) presenta l'arrangiamento e i controlli in eframe. [control](src/control/mod.rs) gestisce la rete su un thread dedicato e consegna le richieste al thread proprietario della sessione tramite un canale limitato. Tutte le modifiche alla sessione avvengono in sequenza sullo stesso thread.
 
@@ -121,6 +135,8 @@ I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPF
 - Le [forme d'onda](src/audio/waveform.rs) decodificano i WAV per blocchi e conservano un inviluppo min/max a risoluzione limitata. La GUI richiede la forma d'onda dei clip visibili su un worker separato e riusa il risultato per tutti gli slot che puntano allo stesso clip.
 
 Lo [scheduler](src/audio/scheduler.rs) compila gli intervalli musicali in intervalli di frame semiaperti `[inizio, fine)`. Il worker conta i frame in acquisizione quando registra e alimenta un buffer di uscita consumato da CPAL. I callback scambiano solo campioni e indicatori atomici. Una take completata è subito disponibile in memoria, così uno slot adiacente può partire prima che il writer separato finisca di salvare il WAV. Il riferimento del progetto viene aggiornato dopo la pubblicazione del file.
+
+Lo [stadio DSP master](src/audio/dsp.rs) riceve frame stereo da entrambi i percorsi di uscita. I processori possiedono il proprio stato di callback. I parametri arrivano tramite atomiche e il gain viene interpolato in circa 5 ms. Il meter pubblica una volta per callback. Le code rtrb pubblicano e consumano blocchi, mentre lo scheduler mantiene le transizioni al singolo frame. Il worker riusa i vettori dello stato degli slot e rileva arresti di progresso dei dispositivi. Le callback segnalano la causa del guasto con indicatori atomici, che il worker converte in messaggi.
 
 L'ingresso e l'uscita dello scheduler usano la stessa frequenza nominale. L'accodamento d'uscita introduce latenza hardware e applicativa. La deriva fra clock di dispositivi distinti può esaurire o saturare la coda. In entrambi i casi il transport si ferma. Scheduler e anteprima usano buffer di take limitati. L'arrangiamento può precaricare fino a 32 milioni di campioni mono e programmare fino a 32 milioni di frame complessivi di registrazione armata per avvio.
 

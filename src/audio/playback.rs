@@ -1,3 +1,4 @@
+use super::dsp::{Master, OutputStage, StreamFault, Watchdog};
 use super::{
     Result,
     device::{INIT_TIMEOUT, pcm},
@@ -134,7 +135,9 @@ impl Cursor {
         &mut self,
         data: &mut [T],
         channels: usize,
+        stage: &mut OutputStage,
     ) -> usize {
+        stage.begin();
         let mut written = 0;
         for frame in data.chunks_mut(channels) {
             let value = if self.done() {
@@ -145,8 +148,9 @@ impl Cursor {
                 written += 1;
                 value
             };
-            frame.fill(T::from_sample(value.clamp(-1.0, 1.0 - f32::EPSILON)));
+            stage.write_mono(value, frame);
         }
+        stage.end();
         written
     }
 }
@@ -154,7 +158,9 @@ impl Cursor {
 pub(super) struct Playback {
     _stream: cpal::Stream,
     finished: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<StreamFault>,
+    master: Arc<Master>,
+    watchdog: Watchdog,
 }
 
 impl Playback {
@@ -163,9 +169,10 @@ impl Playback {
         config: cpal::StreamConfig,
         format: cpal::SampleFormat,
         audio: Decoded,
+        master: Arc<Master>,
     ) -> Result<Self> {
         let finished = Arc::new(AtomicBool::new(false));
-        let failed = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(StreamFault::default());
         let stream = pcm!(
             format,
             output,
@@ -173,21 +180,28 @@ impl Playback {
             config,
             audio,
             finished.clone(),
-            failed.clone()
+            failed.clone(),
+            master.clone()
         )?;
         stream.play()?;
         Ok(Self {
             _stream: stream,
             finished,
             failed,
+            watchdog: Watchdog::new(master.output_frames()),
+            master,
         })
     }
 
-    pub fn complete(&self) -> Result<bool> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err("Audio output stream failed or disconnected".into());
+    pub fn complete(&mut self) -> Result<bool> {
+        if let Some(message) = self.failed.message() {
+            return Err(format!("Audio output: {message}").into());
         }
-        Ok(self.finished.load(Ordering::Acquire))
+        let finished = self.finished.load(Ordering::Acquire);
+        if !finished && self.watchdog.stalled(self.master.output_frames()) {
+            return Err("Audio output stopped consuming frames".into());
+        }
+        Ok(finished)
     }
 }
 
@@ -196,7 +210,8 @@ fn output<T: SizedSample + FromSample<f32>>(
     config: cpal::StreamConfig,
     audio: Decoded,
     finished: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<StreamFault>,
+    master: Arc<Master>,
 ) -> Result<cpal::Stream> {
     let channels = usize::from(config.channels);
     let sample_rate = config.sample_rate;
@@ -206,10 +221,11 @@ fn output<T: SizedSample + FromSample<f32>>(
         output_rate: sample_rate,
     };
     let mut end_at = None;
+    let mut stage = OutputStage::new(master.clone(), sample_rate);
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], info| {
-            let written = cursor.render(data, channels);
+            let written = cursor.render(data, channels, &mut stage);
             let timestamps = info.timestamp();
             if end_at.is_none() && cursor.done() {
                 let nanos = (written as u64 * 1_000_000_000).div_ceil(u64::from(sample_rate));
@@ -219,7 +235,7 @@ fn output<T: SizedSample + FromSample<f32>>(
                 finished.store(true, Ordering::Release);
             }
         },
-        move |_| failed.store(true, Ordering::Release),
+        move |error| failed.report(error.kind(), &master),
         INIT_TIMEOUT,
     )?)
 }
@@ -238,10 +254,11 @@ mod tests {
             phase: 0,
             output_rate: 48_000,
         };
+        let mut stage = OutputStage::new(Arc::new(Master::default()), 48_000);
         let mut first = [0.0f32; 2];
         let mut rest = [9.0f32; 8];
-        assert_eq!(cursor.render(&mut first, 2), 1);
-        assert_eq!(cursor.render(&mut rest, 2), 3);
+        assert_eq!(cursor.render(&mut first, 2, &mut stage), 1);
+        assert_eq!(cursor.render(&mut rest, 2, &mut stage), 3);
         assert_eq!(first, [0.0, 0.0]);
         assert_eq!(rest, [0.25, 0.25, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0]);
         assert!(cursor.done());

@@ -1,13 +1,16 @@
 mod arrangement;
 mod device;
+mod dsp;
 mod playback;
 mod record;
 mod scheduler;
 mod waveform;
 
-use arrangement::{Arrangement, CompletedTake};
+use arrangement::{Arrangement, CompletedTake, TimelineRequest};
 pub use arrangement::{TimelinePhase, TimelineStatus};
 pub use device::Devices;
+use dsp::Master;
+pub use dsp::{AudioDiagnostics, MAX_MASTER_DB, MIN_MASTER_DB};
 pub use waveform::Waveform;
 
 use crate::{
@@ -89,12 +92,16 @@ enum Active {
 struct Engine {
     host: cpal::Host,
     active: Active,
+    master: Arc<Master>,
     status: Arc<Mutex<AudioStatus>>,
 }
 
 impl Engine {
     fn set_activity(&mut self, activity: Activity) {
         let mut status = self.status.lock().unwrap();
+        if matches!(activity, Activity::Idle) {
+            self.master.clear_peak();
+        }
         status.activity = activity;
         status.last_error = None;
     }
@@ -106,9 +113,10 @@ impl Engine {
             Active::Playing(playback) => playback.complete(),
             Active::Timeline(arrangement) => {
                 let result = arrangement.service();
-                let mut timeline = arrangement.status();
                 if !matches!(result, Ok(false)) {
+                    let mut timeline = arrangement.status();
                     self.active = Active::Idle;
+                    self.master.clear_peak();
                     timeline.phase = TimelinePhase::Stopped;
                     timeline.recording_slots.clear();
                     timeline.playback_slots.clear();
@@ -117,7 +125,10 @@ impl Engine {
                     status.last_error = result.err().map(|error| error.to_string());
                     status.timeline = Some(timeline);
                 } else {
-                    self.status.lock().unwrap().timeline = Some(timeline);
+                    let mut status = self.status.lock().unwrap();
+                    if let Some(timeline) = status.timeline.as_mut() {
+                        arrangement.update_status(timeline);
+                    }
                 }
                 return;
             }
@@ -130,6 +141,7 @@ impl Engine {
             }
             Err(error) => {
                 self.active = Active::Idle;
+                self.master.clear_peak();
                 let mut status = self.status.lock().unwrap();
                 status.activity = Activity::Idle;
                 status.last_error = Some(error.to_string());
@@ -152,6 +164,7 @@ pub struct Audio {
     jobs: Option<SyncSender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
     media_events: MediaEvents,
+    master: Arc<Master>,
     status: Arc<Mutex<AudioStatus>>,
 }
 
@@ -160,10 +173,13 @@ impl Default for Audio {
         let (jobs, receiver) = mpsc::sync_channel::<Job>(8);
         let status = Arc::new(Mutex::new(AudioStatus::default()));
         let worker_status = status.clone();
+        let master = Arc::new(Master::default());
+        let worker_master = master.clone();
         let worker = std::thread::spawn(move || {
             let mut engine = Engine {
                 host: cpal::default_host(),
                 active: Active::Idle,
+                master: worker_master,
                 status: worker_status,
             };
             loop {
@@ -184,6 +200,7 @@ impl Default for Audio {
             jobs: Some(jobs),
             worker: Some(worker),
             media_events: Arc::new(Mutex::new(Vec::new())),
+            master,
             status,
         }
     }
@@ -211,11 +228,23 @@ impl Audio {
                 let _ = send.send(job(engine));
             }))
             .map_err(|_| "The audio worker stopped")?;
-        receive.recv().map_err(|_| "The audio worker stopped")?
+        let result = receive.recv().map_err(|_| "The audio worker stopped")?;
+        if let Err(error) = &result {
+            self.status.lock().unwrap().last_error = Some(error.to_string());
+        }
+        result
     }
 
     pub fn status(&self) -> AudioStatus {
         self.status.lock().unwrap().clone()
+    }
+
+    pub fn diagnostics(&self) -> AudioDiagnostics {
+        self.master.diagnostics()
+    }
+
+    pub(crate) fn set_master_gain(&self, db: f32) {
+        self.master.set_gain_db(db);
     }
 
     pub(crate) fn start_timeline(
@@ -232,11 +261,14 @@ impl Audio {
             let arrangement = Arrangement::new(
                 &engine.host,
                 settings,
-                project,
-                directory,
-                start,
-                armed,
+                TimelineRequest {
+                    project,
+                    directory,
+                    start,
+                    armed,
+                },
                 events,
+                engine.master.clone(),
             )?;
             let timeline = arrangement.status();
             engine.active = Active::Timeline(Box::new(arrangement));
@@ -250,7 +282,9 @@ impl Audio {
         self.request(move |engine| {
             if let Active::Timeline(arrangement) = &mut engine.active {
                 arrangement.pause(pause);
-                engine.status.lock().unwrap().timeline = Some(arrangement.status());
+                if let Some(timeline) = engine.status.lock().unwrap().timeline.as_mut() {
+                    arrangement.update_status(timeline);
+                }
             }
             Ok(())
         })
@@ -318,6 +352,7 @@ impl Audio {
                 settings.input_channel,
                 &directory,
                 clip,
+                engine.master.clone(),
             )?;
             engine.active = Active::Recording(Box::new(recording));
             engine.set_activity(Activity::Recording {
@@ -356,7 +391,13 @@ impl Audio {
                 Direction::Output.select(&engine.host, settings.output_device.as_deref())?;
             let (config, format) = Direction::Output.config(&device, &settings)?;
             let decoded = playback::decode(&path)?;
-            engine.active = Active::Playing(Playback::start(&device, config, format, decoded)?);
+            engine.active = Active::Playing(Playback::start(
+                &device,
+                config,
+                format,
+                decoded,
+                engine.master.clone(),
+            )?);
             engine.set_activity(Activity::Playing {
                 clip_id: id,
                 device: device.to_string(),

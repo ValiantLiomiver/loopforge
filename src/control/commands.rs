@@ -1,6 +1,6 @@
 use loopforge::{
-    audio::AudioSettings,
-    project::SESSION_FILE,
+    audio::{AudioSettings, MAX_MASTER_DB, MIN_MASTER_DB},
+    project::{self, PREVIOUS_FILE, SESSION_FILE},
     session::Session,
     timeline::{ClipId, SlotId, SlotType, TrackId},
     transport::Tick,
@@ -35,6 +35,18 @@ struct Save {
     folder: String,
     #[serde(default)]
     overwrite: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Folder {
+    folder: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MasterConfig {
+    gain_db: f32,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +179,18 @@ pub(super) fn tools() -> Value {
             &["folder"][..]
         ),
         tool(
+            "project_check",
+            "Check the primary and previous manifests and report unavailable media without modifying the project.",
+            json!({"folder":folder}),
+            &["folder"][..]
+        ),
+        tool(
+            "project_recover",
+            "Load the previous valid save as unsaved edits. Use project_save to publish it.",
+            json!({"folder":folder,"discard_unsaved":flag}),
+            &["folder"][..]
+        ),
+        tool(
             "transport",
             "Play, pause, stop (rewind), or seek. Seek takes a tick at 960 ticks per quarter note.",
             json!({"action":{"enum":["play","pause","stop","seek"]},"tick":{"type":"integer","minimum":0}}),
@@ -181,6 +205,18 @@ pub(super) fn tools() -> Value {
         tool(
             "audio_status",
             "Read audio settings, device activity, and any stream error.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
+            "audio_master",
+            "Change the saved project master gain for scheduled and manual playback, including during playback.",
+            json!({"gain_db":{"type":"number","minimum":MIN_MASTER_DB,"maximum":MAX_MASTER_DB}}),
+            &["gain_db"][..]
+        ),
+        tool(
+            "audio_diagnostics",
+            "Read the output peak, audio frame and fault counters, and the last audio error.",
             json!({}),
             &[][..]
         ),
@@ -318,6 +354,19 @@ pub fn execute(
                 .map_err(|error| error.to_string())?;
             Ok(json!({"folder":input.folder}))
         }
+        "project_check" => {
+            let input: Folder = args(arguments)?;
+            Ok(json!(project::check(&project_folder(root, &input.folder)?)))
+        }
+        "project_recover" => {
+            let input: Open = args(arguments)?;
+            session
+                .recover(&project_folder(root, &input.folder)?, input.discard_unsaved)
+                .map_err(|error| error.to_string())?;
+            Ok(
+                json!({"folder":input.folder,"name":session.project.metadata.name,"unsaved":session.dirty}),
+            )
+        }
         "transport" => {
             let input: Transport = args(arguments)?;
             if matches!(input.action, Action::Play | Action::Seek) && session.uses_audio_timeline()
@@ -345,6 +394,21 @@ pub fn execute(
         "audio_status" => {
             let _: Empty = args(arguments)?;
             Ok(json!(session.audio.status()))
+        }
+        "audio_master" => {
+            let input: MasterConfig = args(arguments)?;
+            session
+                .configure_master(input.gain_db)
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"gain_db":session.project.master_gain_db,"unsaved":session.dirty}))
+        }
+        "audio_diagnostics" => {
+            let _: Empty = args(arguments)?;
+            Ok(json!({
+                "master_gain_db":session.project.master_gain_db,
+                "counters":session.audio.diagnostics(),
+                "last_error":session.audio.status().last_error
+            }))
         }
         "audio_configure" => {
             let settings: AudioSettings = args(arguments)?;
@@ -504,7 +568,12 @@ fn project_folder(root: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("Provide a single project folder name".into());
     }
     let folder = root.join(path);
-    for path in [&folder, &folder.join("media"), &folder.join(SESSION_FILE)] {
+    for path in [
+        &folder,
+        &folder.join("media"),
+        &folder.join(SESSION_FILE),
+        &folder.join(PREVIOUS_FILE),
+    ] {
         match path.symlink_metadata() {
             Ok(info) if info.is_symlink() => {
                 return Err("Symbolic links are unavailable through MCP".into());

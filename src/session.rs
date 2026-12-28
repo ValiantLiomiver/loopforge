@@ -1,5 +1,5 @@
 use crate::{
-    audio::{Activity, Audio, TimelinePhase, TimelineStatus},
+    audio::{Activity, Audio, MAX_MASTER_DB, MIN_MASTER_DB, TimelinePhase, TimelineStatus},
     project::{self, Project},
     timeline::{AudioClip, ClipId, SlotId, SlotType, TrackId},
     transport::{PlayState, PreviewClock, SampleClock, Tick, Transport},
@@ -349,7 +349,33 @@ impl Session {
         Ok(())
     }
 
+    pub fn configure_master(&mut self, gain_db: f32) -> io::Result<()> {
+        if !(MIN_MASTER_DB..=MAX_MASTER_DB).contains(&gain_db) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Master gain must be between −60 and +12 dB",
+            ));
+        }
+        self.dirty |= self.project.master_gain_db != gain_db;
+        self.project.master_gain_db = gain_db;
+        self.audio.set_master_gain(gain_db);
+        Ok(())
+    }
+
     pub fn open(&mut self, directory: &Path, discard_unsaved: bool) -> io::Result<()> {
+        self.open_manifest(directory, discard_unsaved, false)
+    }
+
+    pub fn recover(&mut self, directory: &Path, discard_unsaved: bool) -> io::Result<()> {
+        self.open_manifest(directory, discard_unsaved, true)
+    }
+
+    fn open_manifest(
+        &mut self,
+        directory: &Path,
+        discard_unsaved: bool,
+        previous: bool,
+    ) -> io::Result<()> {
         self.sync_timeline();
         if self.dirty && !discard_unsaved {
             return Err(io::Error::other(
@@ -357,10 +383,15 @@ impl Session {
             ));
         }
         self.check_recording()?;
-        let project = project::load(directory)?;
+        let project = if previous {
+            project::load_previous(directory)?
+        } else {
+            project::load(directory)?
+        };
         self.audio.stop_playback().map_err(io::Error::other)?;
-        self.project = project;
         self.stop()?;
+        self.audio.set_master_gain(project.master_gain_db);
+        self.project = project;
         self.scheduled_recording = false;
         self.last_take_error = None;
         self.saved_directory = Some(
@@ -368,7 +399,7 @@ impl Session {
                 .canonicalize()
                 .unwrap_or_else(|_| directory.into()),
         );
-        self.dirty = false;
+        self.dirty = previous;
         Ok(())
     }
 
