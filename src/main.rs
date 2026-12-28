@@ -31,10 +31,13 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
         }
     };
+    let artwork = gui::brand::logo()?;
+    let icon = gui::brand::window_icon(&artwork);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 780.0])
-            .with_min_inner_size([920.0, 480.0]),
+            .with_min_inner_size([920.0, 480.0])
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -42,7 +45,11 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         options,
         Box::new(move |context| {
             let receiver = control.map(|control| control.start(context.egui_ctx.clone()));
-            Ok(Box::new(gui::Window::new(&context.egui_ctx, receiver)))
+            Ok(Box::new(gui::Window::new(
+                &context.egui_ctx,
+                receiver,
+                artwork,
+            )))
         }),
     )
     .map_err(|error| error.to_string().into())

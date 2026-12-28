@@ -1,4 +1,7 @@
-use super::{ACCENT, Window};
+use super::{
+    Window,
+    brand::{CYAN, ORANGE, RAISED, SURFACE},
+};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use loopforge::{
     timeline::{SlotType, Track},
@@ -53,11 +56,11 @@ impl Window {
         let x_at = |tick: Tick| rect.left() + BAR * (tick.0 as f32 / meter.bar_ticks() as f32);
         let y_at = |row: usize| rect.top() + HEADER + ROW * row as f32;
 
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(25, 30, 39));
+        painter.rect_filled(rect, 4.0, SURFACE);
         painter.rect_filled(
             Rect::from_min_max(rect.min, pos2(rect.right(), y_at(0))),
             4.0,
-            Color32::from_rgb(35, 41, 52),
+            RAISED,
         );
         let clip = painter.clip_rect();
         let first = ((clip.left() - rect.left()) / BAR).floor().max(0.0) as u32;
@@ -102,11 +105,8 @@ impl Window {
                     continue;
                 }
                 let (fill, edge) = match slot.kind {
-                    SlotType::RecordingTarget => (
-                        Color32::from_rgb(84, 40, 54),
-                        Color32::from_rgb(251, 131, 151),
-                    ),
-                    SlotType::PlaybackSlot => (Color32::from_rgb(32, 73, 72), ACCENT),
+                    SlotType::RecordingTarget => (Color32::from_rgb(66, 39, 23), ORANGE),
+                    SlotType::PlaybackSlot => (Color32::from_rgb(19, 57, 64), CYAN),
                     SlotType::EmptySlot => (
                         Color32::from_rgb(44, 49, 64),
                         Color32::from_rgb(160, 174, 197),
@@ -145,11 +145,7 @@ impl Window {
         }
         let tick = self.session.status().tick;
         let playhead = x_at(tick).min(rect.right() - 1.0);
-        painter.vline(
-            playhead,
-            rect.top()..=rect.bottom(),
-            Stroke::new(2.0, ACCENT),
-        );
+        painter.vline(playhead, rect.top()..=rect.bottom(), Stroke::new(2.0, CYAN));
     }
 }
 

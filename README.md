@@ -1,5 +1,9 @@
 # Loopforge
 
+<p align="center">
+  <img src="assets/brand/loopforge.png" width="640" alt="Logo Loopforge con simbolo dell’infinito dal ciano all’arancio">
+</p>
+
 Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 1 comprende un transport silenzioso, il modello dell'arrangiamento, il salvataggio dei progetti e il controllo MCP della sessione attiva.
 
 ## Avvio
@@ -65,3 +69,9 @@ I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPF
 Il backend CPAL e la gestione dei buffer e dei dispositivi sono previsti per il Milestone 2. rtrb permetterà il passaggio di comandi e buffer preallocati fra controllo e callback. I/O su disco, codifica WAV e decodifica Symphonia saranno eseguiti fuori dal callback. Le comunicazioni fra worker non real-time potranno usare Crossbeam dove serve. La GUI segnala **Audio offline** e **Record** resta disattivato. Gli slot mostrano tipo e nome dell'eventuale clip. Forme d'onda, spostamento, duplicazione e rimozione degli slot appartengono ai milestone successivi.
 
 Per il Milestone 3, lo scheduler dovrà consumare il contatore di frame del backend audio e rispettare intervalli semiaperti `[inizio, fine)`. Il piano è avviare la registrazione sul confine iniziale attraversato durante il play, anche per più tracce nello stesso frame. Un seek oltre il confine iniziale salterà la registrazione per quel passaggio. Stop, seek e cambio di tempo interromperanno eventuali take parziali. La pausa congelerà il cursore. Ogni giro di loop potrà riattivare lo stesso target una volta. Una take completata sarà assegnata agli slot playback compatibili per durata sulla stessa traccia.
+
+## Identità visiva
+
+Il [logo ufficiale](assets/brand/loopforge.png) è l'asset di riferimento per documentazione e interfaccia. La finestra presenta il marchio completo, mentre l'icona compatta usa il simbolo dell'infinito. Per i controlli e le etichette l'app usa [Oxanium Medium](https://github.com/sevmeyer/oxanium), distribuito con la [licenza SIL Open Font](assets/brand/Oxanium-OFL.txt). I contatori e il righello usano il monospace per mantenere allineate le cifre.
+
+In interfaccia il grafite fa da sfondo, il ciano identifica riproduzione, testina e selezione, e l'arancio evidenzia i target di registrazione e gli avvisi.

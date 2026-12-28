@@ -1,6 +1,8 @@
 mod arrangement;
+pub mod brand;
 
 use crate::control::Call;
+use brand::{CYAN, ORANGE};
 use eframe::egui::{self, Color32, RichText};
 use loopforge::{
     project::SESSION_FILE,
@@ -10,8 +12,6 @@ use loopforge::{
 };
 use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 
-const ACCENT: Color32 = Color32::from_rgb(113, 226, 205);
-
 enum FileAction {
     Open,
     Save,
@@ -19,6 +19,7 @@ enum FileAction {
 
 pub struct Window {
     session: Session,
+    logo: egui::TextureHandle,
     remote: Option<Receiver<Call>>,
     path: String,
     notice: Option<(String, bool)>,
@@ -30,23 +31,25 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(ctx: &egui::Context, remote: Option<Receiver<Call>>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(20, 23, 30);
-        visuals.window_fill = Color32::from_rgb(28, 33, 42);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(41, 47, 59);
-        visuals.selection.bg_fill = Color32::from_rgb(33, 85, 82);
-        visuals.selection.stroke.color = ACCENT;
-        ctx.set_visuals(visuals);
-        ctx.style_mut_of(egui::Theme::Dark, |style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        });
-
+    pub fn new(
+        ctx: &egui::Context,
+        remote: Option<Receiver<Call>>,
+        artwork: egui::IconData,
+    ) -> Self {
+        brand::apply(ctx);
+        let logo = ctx.load_texture(
+            "loopforge-wordmark",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [artwork.width as usize, artwork.height as usize],
+                &artwork.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let session = Session::default();
         Self {
             track: session.project.tracks.first().map(|track| track.id),
             session,
+            logo,
             remote,
             path: "Untitled.loopforge".into(),
             notice: None,
@@ -59,7 +62,7 @@ impl Window {
 
     fn transport_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("LOOPFORGE").strong().size(20.0).color(ACCENT));
+            ui.add(brand::wordmark(&self.logo));
             ui.separator();
             let playing = self.session.is_playing();
             if ui.button(if playing { "Pause" } else { "Play" }).clicked() {
@@ -95,7 +98,7 @@ impl Window {
                 RichText::new(format!("{:03}.{:02}", status.bar, status.beat))
                     .monospace()
                     .size(22.0)
-                    .color(ACCENT),
+                    .color(CYAN),
             )
             .on_hover_text("Bar and beat");
             ui.monospace(format!("{} smp", status.sample_frame))
@@ -105,12 +108,8 @@ impl Window {
                 let _ = self.session.configure(None, None, Some(looping));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Audio offline")
-                        .small()
-                        .color(Color32::from_rgb(222, 175, 115)),
-                )
-                .on_hover_text("Silent transport preview");
+                ui.label(RichText::new("Audio offline").small().color(ORANGE))
+                    .on_hover_text("Silent transport preview");
             });
         });
     }
@@ -322,7 +321,7 @@ impl eframe::App for Window {
             self.project_bar(ui);
             self.slot_bar(ui);
             if let Some((message, error)) = &self.notice {
-                ui.colored_label(if *error { Color32::LIGHT_RED } else { ACCENT }, message);
+                ui.colored_label(if *error { Color32::LIGHT_RED } else { CYAN }, message);
             }
             ui.separator();
             self.arrangement(ui);
