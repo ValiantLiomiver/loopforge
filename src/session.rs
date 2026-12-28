@@ -1,16 +1,19 @@
 use crate::{
+    audio::{Activity, Audio},
     project::{self, Project},
+    timeline::{AudioClip, ClipId, TrackId},
     transport::{PlayState, PreviewClock, SampleClock, Tick, Transport},
 };
 use serde::Serialize;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub struct Session {
     pub project: Project,
+    pub audio: Audio,
     transport: Transport,
     preview: PreviewClock,
     last_update: Instant,
@@ -32,6 +35,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             project: Project::default(),
+            audio: Audio::default(),
             transport: Transport::default(),
             preview: PreviewClock::default(),
             last_update: Instant::now(),
@@ -63,7 +67,7 @@ impl Session {
             tick,
             bar,
             beat,
-            audio_online: false,
+            audio_online: !matches!(self.audio.status().activity, Activity::Idle),
         }
     }
 
@@ -141,7 +145,10 @@ impl Session {
                 "Unsaved changes. Save first or explicitly discard them.",
             ));
         }
-        self.project = project::load(directory)?;
+        self.check_recording()?;
+        let project = project::load(directory)?;
+        self.audio.stop_playback().map_err(io::Error::other)?;
+        self.project = project;
         self.stop();
         self.saved_directory = Some(
             directory
@@ -150,6 +157,72 @@ impl Session {
         );
         self.dirty = false;
         Ok(())
+    }
+
+    pub fn record_audio(&mut self, track_id: TrackId) -> io::Result<()> {
+        if !self.project.tracks.iter().any(|track| track.id == track_id) {
+            return Err(io::Error::other("Track does not exist"));
+        }
+        let directory = self
+            .saved_directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Save the project in a folder before recording"))?;
+        let id = self
+            .project
+            .clips
+            .iter()
+            .map(|clip| clip.id.0)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Clip IDs exhausted"))?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let clip = AudioClip {
+            id: ClipId(id),
+            track_id: Some(track_id),
+            name: format!("Take {id}"),
+            path: format!("media/take-{id}-{nonce}.wav").into(),
+        };
+        project::media_path(directory, &clip.path, true)?;
+        self.audio
+            .record(directory.clone(), clip, track_id)
+            .map_err(io::Error::other)
+    }
+
+    pub fn finish_recording(&mut self) -> io::Result<ClipId> {
+        let clip = self.audio.finish_recording().map_err(io::Error::other)?;
+        let id = clip.id;
+        self.project.clips.push(clip);
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn play_audio(&self, id: ClipId) -> io::Result<()> {
+        let directory = self
+            .saved_directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Open a saved audio project first"))?;
+        let clip = self
+            .project
+            .clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .ok_or_else(|| io::Error::other("Clip does not exist"))?;
+        let path = project::media_path(directory, &clip.path, false)?;
+        self.audio.play(id, path).map_err(io::Error::other)
+    }
+
+    fn check_recording(&self) -> io::Result<()> {
+        if matches!(self.audio.status().activity, Activity::Recording { .. }) {
+            Err(io::Error::other(
+                "Finish recording before opening or saving a project",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn is_saved_directory(&self, directory: &Path) -> bool {
@@ -162,8 +235,17 @@ impl Session {
     }
 
     pub fn save(&mut self, directory: &Path, overwrite: bool) -> io::Result<()> {
-        let replace = overwrite || self.is_saved_directory(directory);
-        project::save_to(directory, &self.project, replace)?;
+        self.check_recording()?;
+        let same_directory = self.is_saved_directory(directory);
+        let replace = overwrite || same_directory;
+        if let Some(source) = self.saved_directory.as_deref()
+            && !same_directory
+            && !self.project.clips.is_empty()
+        {
+            project::save_with_media(source, directory, &self.project, replace)?;
+        } else {
+            project::save_to(directory, &self.project, replace)?;
+        }
         self.saved_directory = Some(
             directory
                 .canonicalize()

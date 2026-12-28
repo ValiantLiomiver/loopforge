@@ -1,5 +1,7 @@
 mod storage;
 
+pub(crate) use storage::{media_path, save_with_media};
+
 pub use storage::{SESSION_FILE, load, save, save_to};
 
 use crate::{
@@ -156,6 +158,13 @@ impl Project {
                     return Err("Invalid clip assignment");
                 }
             }
+        }
+        if self
+            .clips
+            .iter()
+            .any(|clip| clip.track_id.is_some_and(|id| !track_ids.contains(&id)))
+        {
+            return Err("Clip belongs to a missing track");
         }
         Ok(())
     }

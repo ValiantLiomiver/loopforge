@@ -1,0 +1,291 @@
+mod device;
+mod playback;
+mod record;
+
+pub use device::Devices;
+
+use crate::timeline::{AudioClip, ClipId, TrackId};
+use device::Direction;
+use playback::Playback;
+use record::Recording;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError, SyncSender},
+    },
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Job = Box<dyn FnOnce(&mut Engine) + Send>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioSettings {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub buffer_frames: Option<u32>,
+    pub input_channel: u16,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            sample_rate: None,
+            buffer_frames: None,
+            input_channel: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Activity {
+    #[default]
+    Idle,
+    Recording {
+        track_id: TrackId,
+        device: String,
+        sample_rate: u32,
+    },
+    Playing {
+        clip_id: ClipId,
+        device: String,
+        sample_rate: u32,
+    },
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct AudioStatus {
+    pub settings: AudioSettings,
+    pub activity: Activity,
+    pub last_error: Option<String>,
+}
+
+enum Active {
+    Idle,
+    Recording(Box<Recording>),
+    Playing(Playback),
+}
+
+struct Engine {
+    host: cpal::Host,
+    active: Active,
+    status: Arc<Mutex<AudioStatus>>,
+}
+
+impl Engine {
+    fn set_activity(&mut self, activity: Activity) {
+        let mut status = self.status.lock().unwrap();
+        status.activity = activity;
+        status.last_error = None;
+    }
+
+    fn service(&mut self) {
+        let result = match &mut self.active {
+            Active::Idle => return,
+            Active::Recording(recording) => recording.drain().map(|()| false),
+            Active::Playing(playback) => playback.complete(),
+        };
+        match result {
+            Ok(false) => {}
+            Ok(true) => {
+                self.active = Active::Idle;
+                self.set_activity(Activity::Idle);
+            }
+            Err(error) => {
+                self.active = Active::Idle;
+                let mut status = self.status.lock().unwrap();
+                status.activity = Activity::Idle;
+                status.last_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        if matches!(self.active, Active::Idle) {
+            Ok(())
+        } else {
+            Err("Stop the current recording or playback first".into())
+        }
+    }
+}
+
+pub struct Audio {
+    jobs: Option<SyncSender<Job>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    status: Arc<Mutex<AudioStatus>>,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        let (jobs, receiver) = mpsc::sync_channel::<Job>(8);
+        let status = Arc::new(Mutex::new(AudioStatus::default()));
+        let worker_status = status.clone();
+        let worker = std::thread::spawn(move || {
+            let mut engine = Engine {
+                host: cpal::default_host(),
+                active: Active::Idle,
+                status: worker_status,
+            };
+            loop {
+                let next = if matches!(engine.active, Active::Idle) {
+                    receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    receiver.recv_timeout(Duration::from_millis(8))
+                };
+                match next {
+                    Ok(job) => job(&mut engine),
+                    Err(RecvTimeoutError::Timeout) => (),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                engine.service();
+            }
+        });
+        Self {
+            jobs: Some(jobs),
+            worker: Some(worker),
+            status,
+        }
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        drop(self.jobs.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Audio {
+    fn request<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.jobs
+            .as_ref()
+            .expect("running audio worker")
+            .send(Box::new(move |engine| {
+                let _ = send.send(job(engine));
+            }))
+            .map_err(|_| "The audio worker stopped")?;
+        receive.recv().map_err(|_| "The audio worker stopped")?
+    }
+
+    pub fn status(&self) -> AudioStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn devices(&self) -> Result<Devices> {
+        self.request(|engine| device::list(&engine.host))
+    }
+
+    pub fn configure(&self, settings: AudioSettings) -> Result<()> {
+        self.request(move |engine| {
+            engine.require_idle()?;
+            if !matches!(settings.sample_rate, None | Some(8_000..=384_000))
+                || !matches!(settings.buffer_frames, None | Some(16..=8192))
+                || settings.input_channel == 0
+            {
+                return Err("Invalid audio sample rate, buffer size or input channel".into());
+            }
+            for (direction, id) in [
+                (Direction::Input, &settings.input_device),
+                (Direction::Output, &settings.output_device),
+            ] {
+                if let Some(id) = id {
+                    let device = direction.select(&engine.host, Some(id))?;
+                    direction.config(&device, &settings)?;
+                }
+            }
+            let mut status = engine.status.lock().unwrap();
+            status.settings = settings;
+            status.last_error = None;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn record(
+        &self,
+        directory: PathBuf,
+        clip: AudioClip,
+        track_id: TrackId,
+    ) -> Result<()> {
+        self.request(move |engine| {
+            engine.require_idle()?;
+            let settings = engine.status.lock().unwrap().settings.clone();
+            let device = Direction::Input.select(&engine.host, settings.input_device.as_deref())?;
+            let (config, format) = Direction::Input.config(&device, &settings)?;
+            let recording = Recording::start(
+                &device,
+                config,
+                format,
+                settings.input_channel,
+                &directory,
+                clip,
+            )?;
+            engine.active = Active::Recording(Box::new(recording));
+            engine.set_activity(Activity::Recording {
+                track_id,
+                device: device.to_string(),
+                sample_rate: config.sample_rate,
+            });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish_recording(&self) -> Result<AudioClip> {
+        self.request(|engine| {
+            if !matches!(engine.active, Active::Recording(_)) {
+                let status = engine.status.lock().unwrap();
+                return Err(status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "No recording is active".into())
+                    .into());
+            }
+            let Active::Recording(recording) = std::mem::replace(&mut engine.active, Active::Idle)
+            else {
+                unreachable!()
+            };
+            engine.set_activity(Activity::Idle);
+            recording.finish()
+        })
+    }
+
+    pub(crate) fn play(&self, id: ClipId, path: PathBuf) -> Result<()> {
+        self.request(move |engine| {
+            engine.require_idle()?;
+            let settings = engine.status.lock().unwrap().settings.clone();
+            let device =
+                Direction::Output.select(&engine.host, settings.output_device.as_deref())?;
+            let (config, format) = Direction::Output.config(&device, &settings)?;
+            let decoded = playback::decode(&path)?;
+            engine.active = Active::Playing(Playback::start(&device, config, format, decoded)?);
+            engine.set_activity(Activity::Playing {
+                clip_id: id,
+                device: device.to_string(),
+                sample_rate: config.sample_rate,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn stop_playback(&self) -> Result<()> {
+        self.request(|engine| {
+            if matches!(engine.active, Active::Playing(_)) {
+                engine.active = Active::Idle;
+                engine.set_activity(Activity::Idle);
+            }
+            Ok(())
+        })
+    }
+}

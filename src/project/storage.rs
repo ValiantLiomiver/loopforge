@@ -1,8 +1,9 @@
 use super::Project;
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Write},
-    path::Path,
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -46,6 +47,79 @@ pub fn save_to(directory: &Path, project: &Project, replace: bool) -> io::Result
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+pub(crate) fn media_path(directory: &Path, relative: &Path, create: bool) -> io::Result<PathBuf> {
+    let mut parts = relative.components().peekable();
+    if parts.peek() != Some(&Component::Normal("media".as_ref())) {
+        return Err(io::Error::other(
+            "Audio files must be inside the media directory",
+        ));
+    }
+    let mut path = directory.to_owned();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::other("Invalid audio path"));
+        };
+        path.push(name);
+        let parent = parts.peek().is_some();
+        match path.symlink_metadata() {
+            Ok(info)
+                if info.is_symlink()
+                    || (parent && !info.is_dir())
+                    || (!parent && !info.is_file()) =>
+            {
+                return Err(io::Error::other(
+                    "Invalid file or symbolic link in the audio path",
+                ));
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+                if parent {
+                    fs::create_dir(&path)?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn save_with_media(
+    source: &Path,
+    destination: &Path,
+    project: &Project,
+    replace: bool,
+) -> io::Result<()> {
+    validate(project)?;
+    if !replace && destination.join(SESSION_FILE).exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "A session already exists in this folder",
+        ));
+    }
+    fs::create_dir_all(destination)?;
+    let mut copied = Vec::new();
+    let mut seen = HashSet::new();
+    let result = (|| {
+        for clip in &project.clips {
+            if seen.insert(&clip.path) {
+                let mut input = File::open(media_path(source, &clip.path, false)?)?;
+                let output = media_path(destination, &clip.path, true)?;
+                let mut file = File::create_new(&output)?;
+                copied.push(output);
+                io::copy(&mut input, &mut file)?;
+                file.sync_all()?;
+            }
+        }
+        save_to(destination, project, replace)
+    })();
+    if result.is_err() {
+        for path in copied {
+            let _ = fs::remove_file(path);
+        }
     }
     result
 }
@@ -94,6 +168,7 @@ mod tests {
         }
         project.clips.push(AudioClip {
             id: ClipId(1),
+            track_id: Some(TrackId(1)),
             name: "Take 1".into(),
             path: "media/take.wav".into(),
         });
@@ -107,6 +182,25 @@ mod tests {
         project.metadata.name = "Revised".into();
         save(&directory, &project).unwrap();
         assert_eq!(load(&directory).unwrap(), project);
+
+        fs::write(directory.join("media/take.wav"), b"take data").unwrap();
+        let other = directory.join("Save-as.loopforge");
+        save_with_media(&directory, &other, &project, false).unwrap();
+        assert_eq!(load(&other).unwrap(), project);
+        assert_eq!(
+            fs::read(other.join("media/take.wav")).unwrap(),
+            b"take data"
+        );
+        assert_eq!(
+            save_with_media(&directory, &other, &project, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs::read(other.join("media/take.wav")).unwrap(),
+            b"take data"
+        );
 
         project.clips[0].path = "media/../outside.wav".into();
         assert_eq!(

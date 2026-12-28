@@ -64,6 +64,8 @@ pub struct RecordingSlot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioClip {
     pub id: ClipId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<TrackId>,
     pub name: String,
     /// Relative to the project directory and rooted under media/.
     pub path: PathBuf,

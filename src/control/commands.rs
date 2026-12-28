@@ -1,7 +1,8 @@
 use loopforge::{
+    audio::AudioSettings,
     project::SESSION_FILE,
     session::Session,
-    timeline::{SlotType, TrackId},
+    timeline::{ClipId, SlotType, TrackId},
     transport::Tick,
 };
 use serde::Deserialize;
@@ -74,6 +75,18 @@ struct SlotAdd {
     kind: SlotType,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordStart {
+    track_id: TrackId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlayClip {
+    clip_id: ClipId,
+}
+
 pub(super) fn tools() -> Value {
     let folder = json!({"type":"string","description":"Single project folder name inside the server's project root"});
     let flag = json!({"type":"boolean"});
@@ -117,6 +130,51 @@ pub(super) fn tools() -> Value {
             &["action"][..]
         ),
         tool(
+            "audio_devices",
+            "List input and output devices with IDs and default formats.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
+            "audio_status",
+            "Read audio settings, device activity, and any stream error.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
+            "audio_configure",
+            "Replace audio settings. Omitted values restore device defaults; input channel is 1-based.",
+            json!({"input_device":{"type":["string","null"]},"output_device":{"type":["string","null"]},
+                "sample_rate":{"type":["integer","null"],"minimum":8000,"maximum":384000},
+                "buffer_frames":{"type":["integer","null"],"minimum":16,"maximum":8192},
+                "input_channel":{"type":"integer","minimum":1,"maximum":65535}}),
+            &[][..]
+        ),
+        tool(
+            "audio_record_start",
+            "Record a mono WAV from the selected input into a saved project's media folder.",
+            json!({"track_id":positive}),
+            &["track_id"][..]
+        ),
+        tool(
+            "audio_record_stop",
+            "Finish the WAV and add its clip reference to the current project.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
+            "audio_play",
+            "Preview a saved project clip through the selected output device.",
+            json!({"clip_id":positive}),
+            &["clip_id"][..]
+        ),
+        tool(
+            "audio_stop",
+            "Stop audio clip playback.",
+            json!({}),
+            &[][..]
+        ),
+        tool(
             "track_add",
             "Add an audio track and return its ID.",
             json!({}),
@@ -156,7 +214,7 @@ pub fn execute(
         "project_status" => {
             let _: Empty = args(arguments)?;
             Ok(
-                json!({"project":session.project,"transport":session.status(),"unsaved":session.dirty}),
+                json!({"project":session.project,"transport":session.status(),"audio":session.audio.status(),"unsaved":session.dirty}),
             )
         }
         "project_configure" => {
@@ -176,6 +234,9 @@ pub fn execute(
         }
         "project_save" => {
             let input: Save = args(arguments)?;
+            if !session.project.clips.is_empty() {
+                require_audio_project(session, root)?;
+            }
             session
                 .save(&project_folder(root, &input.folder)?, input.overwrite)
                 .map_err(|error| error.to_string())?;
@@ -194,6 +255,55 @@ pub fn execute(
                 _ => return Err("A tick is only valid for seek".into()),
             }
             Ok(json!(session.status()))
+        }
+        "audio_devices" => {
+            let _: Empty = args(arguments)?;
+            let devices = session.audio.devices().map_err(|error| error.to_string())?;
+            Ok(json!(devices))
+        }
+        "audio_status" => {
+            let _: Empty = args(arguments)?;
+            Ok(json!(session.audio.status()))
+        }
+        "audio_configure" => {
+            let settings: AudioSettings = args(arguments)?;
+            session
+                .audio
+                .configure(settings)
+                .map_err(|error| error.to_string())?;
+            Ok(json!(session.audio.status()))
+        }
+        "audio_record_start" => {
+            let input: RecordStart = args(arguments)?;
+            require_audio_project(session, root)?;
+            session
+                .record_audio(input.track_id)
+                .map_err(|error| error.to_string())?;
+            Ok(json!(session.audio.status()))
+        }
+        "audio_record_stop" => {
+            let _: Empty = args(arguments)?;
+            require_audio_project(session, root)?;
+            let id = session
+                .finish_recording()
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"clip_id":id,"unsaved":true}))
+        }
+        "audio_play" => {
+            let input: PlayClip = args(arguments)?;
+            require_audio_project(session, root)?;
+            session
+                .play_audio(input.clip_id)
+                .map_err(|error| error.to_string())?;
+            Ok(json!(session.audio.status()))
+        }
+        "audio_stop" => {
+            let _: Empty = args(arguments)?;
+            session
+                .audio
+                .stop_playback()
+                .map_err(|error| error.to_string())?;
+            Ok(json!(session.audio.status()))
         }
         "track_add" => {
             let _: Empty = args(arguments)?;
@@ -257,6 +367,17 @@ pub fn execute(
         }
         _ => Err("Unknown tool".into()),
     }
+}
+
+fn require_audio_project(session: &Session, root: &Path) -> Result<(), String> {
+    let directory = session
+        .saved_directory
+        .as_deref()
+        .ok_or("Save the project in a project folder first")?;
+    if directory.parent() != Some(root) {
+        return Err("Audio operations through MCP require a project folder inside the server's project root".into());
+    }
+    Ok(())
 }
 
 fn project_folder(root: &Path, name: &str) -> Result<PathBuf, String> {

@@ -4,7 +4,7 @@
   <img src="assets/brand/loopforge.png" width="640" alt="Logo Loopforge con simbolo dell’infinito dal ciano all’arancio">
 </p>
 
-Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 1 comprende un transport silenzioso, il modello dell'arrangiamento, il salvataggio dei progetti e il controllo MCP della sessione attiva.
+Loopforge è la base desktop Rust di una DAW con Scheduled Recording Slots. Il Milestone 2 aggiunge a timeline, progetti e controllo MCP l'acquisizione e la riproduzione audio tramite CPAL.
 
 ## Avvio
 
@@ -19,6 +19,17 @@ cargo test
 All'avvio trovi una traccia audio e un arrangiamento di 16 battute in 4/4. **+ Audio track** aggiunge una traccia. Per aggiungere uno slot, scegli traccia, tipo, battuta iniziale e durata, quindi premi **Add slot**. Un clic su una corsia imposta traccia e battuta iniziale nel modulo. Un clic sul righello sposta la testina. **Loop** ripete l'intero arrangiamento. Puoi regolare nome, colore, gain, pan, mute, solo e arm per ciascuna traccia.
 
 **Save** salva la sessione nella cartella indicata in **Folder**. **Open** carica la sessione da una cartella esistente. Per impostazione iniziale la cartella è `Untitled.loopforge` sotto la directory di lavoro.
+
+## Registra e ascolta una take
+
+1. Premi **Save** per creare la cartella del progetto. Le registrazioni vengono scritte in `media/`.
+2. Apri **Audio devices and takes**. Seleziona input e output o mantieni i dispositivi predefiniti. **Input ch** sceglie il canale da registrare, numerato da 1. **Rate** e **Buffer** sostituiscono i valori del dispositivo quando abilitati. Premi **Apply** per applicare le impostazioni.
+3. Scegli una traccia dal selettore sopra la timeline e premi **Record**. Premi **Stop rec** per finalizzare la take e aggiungerla ai clip del progetto. Salva il progetto per conservare il riferimento alla take alla prossima apertura.
+4. Seleziona la take in **Audio devices and takes** e premi **Play take**. **Stop take** interrompe l'ascolto.
+
+Su macOS consenti l'accesso al microfono quando richiesto. Su Linux il backend CPAL predefinito richiede le librerie di sviluppo ALSA per la compilazione.
+
+La registrazione manuale acquisisce un canale per volta in WAV PCM float a 32 bit. L'ascolto riproduce una take per volta, adatta il sample rate a quello dell'uscita e invia il segnale mono ai canali del dispositivo. L'anteprima carica al massimo 32 milioni di campioni mono, circa 11 minuti a 48 kHz. I comandi **Play** e **Stop** della timeline muovono il transport di anteprima. I comandi della take operano separatamente dal transport, dai controlli mixer e dagli slot.
 
 ## Controllo MCP
 
@@ -51,12 +62,18 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `transport` | Play, pause, stop e seek in tick |
 | `track_add` / `track_update` | Creazione traccia e modifica di nome, colore, gain, pan, mute, solo e arm |
 | `slot_add` | Creazione di recording target, playback slot o empty slot usando battute numerate da 1 |
+| `audio_devices` / `audio_status` | Elenco dispositivi, ID, configurazione, attività ed errori dello stream |
+| `audio_configure` | Imposta input, output, sample rate, frame per buffer e canale di acquisizione |
+| `audio_record_start` / `audio_record_stop` | Inizia una take su `track_id` e finalizza il WAV, restituendo `clip_id` |
+| `audio_play` / `audio_stop` | Riproduce il WAV per `clip_id` e interrompe la riproduzione |
 
 Per esempio, `slot_add` con `{"track_id":1,"start_bar":5,"duration_bars":2,"kind":"recording_target"}` crea un target nelle battute 5 e 6. `project_open` richiede `discard_unsaved: true` per scartare modifiche in corso. `project_save` richiede `overwrite: true` per sostituire una sessione diversa già salvata.
 
+Per registrare via MCP, invoca `project_save` con `{"folder":"Prova.loopforge"}`, poi `audio_record_start` con `{"track_id":1}`. Invoca `audio_record_stop` per ottenere il `clip_id`, salva il progetto e passa l'ID ad `audio_play`. Per impostare l'hardware, usa gli ID restituiti da `audio_devices`. `audio_configure` sostituisce le impostazioni precedenti e usa i valori predefiniti per i campi omessi.
+
 Il listener usa loopback per impostazione iniziale. Per consentire un altro computer, imposta `LOOPFORGE_CONTROL_BIND` all'indirizzo IP di una specifica interfaccia del server e `LOOPFORGE_CONTROL_TOKEN` a un segreto di almeno 32 caratteri ASCII senza spazi. Passa lo stesso segreto al bridge tramite ambiente, o all'host HTTP tramite `Authorization: Bearer …`. Il trasporto integrato usa HTTP in chiaro e va usato su loopback, su una rete privata protetta o tramite un tunnel cifrato. Il bridge accetta indirizzi IP numerici e usa la forma `[IPv6]:PORT` per IPv6.
 
-I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPFORGE_PROJECTS`, che deve esistere. Se la variabile manca, il server usa la directory di lavoro. I tool rifiutano i collegamenti simbolici nei percorsi di progetto che utilizzano. La GUI accetta anche percorsi locali assoluti.
+I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPFORGE_PROJECTS`, che deve esistere. Se la variabile manca, il server usa la directory di lavoro. I tool rifiutano i collegamenti simbolici nei percorsi di progetto che utilizzano. La GUI accetta anche percorsi locali assoluti. Apertura, salvataggio e accesso ai media via MCP richiedono un progetto all'interno della radice configurata.
 
 ## Architettura
 
@@ -66,7 +83,8 @@ I tool di salvataggio e apertura accettano un solo nome di cartella sotto `LOOPF
 - [session](src/session.rs) è lo stato applicativo usato dalla GUI e dai tool. Il transport di anteprima deriva i frame dal tempo monotono trascorso e conserva il resto della conversione fra aggiornamenti.
 - [gui](src/gui/mod.rs) presenta l'arrangiamento e i controlli in eframe. [control](src/control/mod.rs) gestisce la rete su un thread dedicato e consegna le richieste al thread proprietario della sessione tramite un canale limitato. Tutte le modifiche alla sessione avvengono in sequenza sullo stesso thread.
 
-Il backend CPAL e la gestione dei buffer e dei dispositivi sono previsti per il Milestone 2. rtrb permetterà il passaggio di comandi e buffer preallocati fra controllo e callback. I/O su disco, codifica WAV e decodifica Symphonia saranno eseguiti fuori dal callback. Le comunicazioni fra worker non real-time potranno usare Crossbeam dove serve. La GUI segnala **Audio offline** e **Record** resta disattivato. Gli slot mostrano tipo e nome dell'eventuale clip. Forme d'onda, spostamento, duplicazione e rimozione degli slot appartengono ai milestone successivi.
+- [audio](src/audio/mod.rs) possiede gli stream CPAL su un worker indipendente. Il callback di input deposita campioni in una coda rtrb preallocata. Il worker scrive e finalizza il WAV con hound. Il callback di output legge campioni già decodificati da Symphonia e converte la frequenza senza allocazioni, I/O o lock nel callback. Il motore scarta una take incompleta in caso di disconnessione o saturazione della coda e mostra l'errore.
+- Gli slot mostrano tipo e nome dell'eventuale clip. Forme d'onda, spostamento, duplicazione e rimozione degli slot appartengono ai milestone successivi.
 
 Per il Milestone 3, lo scheduler dovrà consumare il contatore di frame del backend audio e rispettare intervalli semiaperti `[inizio, fine)`. Il piano è avviare la registrazione sul confine iniziale attraversato durante il play, anche per più tracce nello stesso frame. Un seek oltre il confine iniziale salterà la registrazione per quel passaggio. Stop, seek e cambio di tempo interromperanno eventuali take parziali. La pausa congelerà il cursore. Ogni giro di loop potrà riattivare lo stesso target una volta. Una take completata sarà assegnata agli slot playback compatibili per durata sulla stessa traccia.
 

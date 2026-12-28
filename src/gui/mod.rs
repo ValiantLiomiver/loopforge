@@ -1,10 +1,12 @@
 mod arrangement;
+mod audio;
 pub mod brand;
 
 use crate::control::Call;
 use brand::{CYAN, ORANGE};
 use eframe::egui::{self, Color32, RichText};
 use loopforge::{
+    audio::{Activity, AudioStatus},
     project::SESSION_FILE,
     session::Session,
     timeline::{SlotType, TrackId},
@@ -19,6 +21,7 @@ enum FileAction {
 
 pub struct Window {
     session: Session,
+    audio: audio::Controls,
     logo: egui::TextureHandle,
     remote: Option<Receiver<Call>>,
     path: String,
@@ -49,6 +52,7 @@ impl Window {
         Self {
             track: session.project.tracks.first().map(|track| track.id),
             session,
+            audio: audio::Controls::default(),
             logo,
             remote,
             path: "Untitled.loopforge".into(),
@@ -60,7 +64,7 @@ impl Window {
         }
     }
 
-    fn transport_bar(&mut self, ui: &mut egui::Ui) {
+    fn transport_bar(&mut self, ui: &mut egui::Ui, audio: &AudioStatus) {
         ui.horizontal(|ui| {
             ui.add(brand::wordmark(&self.logo));
             ui.separator();
@@ -75,8 +79,7 @@ impl Window {
             if ui.button("Stop").clicked() {
                 self.session.stop();
             }
-            ui.add_enabled(false, egui::Button::new("Record"))
-                .on_disabled_hover_text("Audio recording arrives in a later milestone");
+            self.record_button(ui, audio);
             ui.separator();
 
             let mut bpm = self.session.project.bpm;
@@ -108,8 +111,12 @@ impl Window {
                 let _ = self.session.configure(None, None, Some(looping));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Audio offline").small().color(ORANGE))
-                    .on_hover_text("Silent transport preview");
+                let (label, color) = match audio.activity {
+                    Activity::Idle => ("Audio idle", Color32::LIGHT_GRAY),
+                    Activity::Recording { .. } => ("Recording", ORANGE),
+                    Activity::Playing { .. } => ("Playing take", CYAN),
+                };
+                ui.label(RichText::new(label).small().color(color));
             });
         });
     }
@@ -142,6 +149,7 @@ impl Window {
                 .map(|()| "Project saved"),
             FileAction::Open => self.session.open(&directory, confirmed).map(|()| {
                 self.reset_slot_selection();
+                self.audio.clip = None;
                 "Project opened"
             }),
         };
@@ -299,9 +307,15 @@ impl eframe::App for Window {
         {
             let opened = call.name == "project_open";
             let file_action = opened || call.name == "project_save";
-            if call.run(&mut self.session) && file_action {
+            let audio_config = call.name == "audio_configure";
+            let succeeded = call.run(&mut self.session);
+            if audio_config && succeeded {
+                self.audio.settings = self.session.audio.status().settings;
+            }
+            if succeeded && file_action {
                 if opened {
                     self.reset_slot_selection();
+                    self.audio.clip = None;
                     self.pending = None;
                 }
                 if let Some(directory) = &self.session.saved_directory {
@@ -309,17 +323,31 @@ impl eframe::App for Window {
                 }
             }
         }
+        let audio_active = self.session.audio.status().activity;
+        if matches!(audio_active, Activity::Recording { .. })
+            && ctx.input(|input| input.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notice = Some((
+                "Stop recording and save the take before closing.".into(),
+                true,
+            ));
+        }
         if self.session.is_playing() {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if !matches!(audio_active, Activity::Idle) {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            self.transport_bar(ui);
+            let audio = self.session.audio.status();
+            self.transport_bar(ui, &audio);
             ui.separator();
             self.project_bar(ui);
             self.slot_bar(ui);
+            self.audio_panel(ui, &audio);
             if let Some((message, error)) = &self.notice {
                 ui.colored_label(if *error { Color32::LIGHT_RED } else { CYAN }, message);
             }

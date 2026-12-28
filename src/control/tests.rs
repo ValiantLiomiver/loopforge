@@ -123,6 +123,18 @@ fn http_and_stdio_bridge_control_the_same_session() {
         ),
         call(16, "transport", json!({"action":"stop"})),
         call(17, "project_status", json!({})),
+        call(18, "audio_status", json!({})),
+        call(
+            19,
+            "audio_configure",
+            json!({"sample_rate":48000,"buffer_frames":256,"input_channel":2}),
+        ),
+        call(20, "audio_record_start", json!({"track_id":900})),
+        call(21, "audio_record_stop", json!({})),
+        call(22, "audio_play", json!({"clip_id":900})),
+        call(23, "audio_stop", json!({})),
+        call(24, "audio_devices", json!({})),
+        call(25, "audio_configure", json!({"input_channel":0})),
     ];
     let mut input = String::new();
     for message in messages {
@@ -140,10 +152,10 @@ fn http_and_stdio_bridge_control_the_same_session() {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(results.len(), 17);
+    assert_eq!(results.len(), 25);
     let result = |id: usize| &results[id - 1]["result"];
     assert_eq!(result(1)["protocolVersion"], VERSION);
-    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 15);
     assert_eq!(result(8)["structuredContent"]["state"], "playing");
     assert_eq!(result(9)["structuredContent"]["state"], "paused");
     assert_eq!(result(10)["structuredContent"]["bar"], 2);
@@ -157,6 +169,17 @@ fn http_and_stdio_bridge_control_the_same_session() {
             .len(),
         2
     );
+    assert_eq!(result(18)["structuredContent"]["activity"]["state"], "idle");
+    assert_eq!(
+        result(19)["structuredContent"]["settings"]["input_channel"],
+        2
+    );
+    for id in [20, 21, 22, 25] {
+        assert_eq!(result(id)["isError"], true, "{id}");
+    }
+    assert_eq!(result(23)["structuredContent"]["activity"]["state"], "idle");
+    assert!(result(24)["structuredContent"]["inputs"].is_array());
+    assert!(result(24)["structuredContent"]["outputs"].is_array());
     assert_eq!(session.project.metadata.name, "MCP take");
     assert_eq!(session.project.tracks[1].name, "Mic");
     assert!(session.project.tracks[1].armed);
