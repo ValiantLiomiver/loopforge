@@ -119,6 +119,7 @@ impl Engine {
                     self.active = Active::Idle;
                     self.master.clear_peak();
                     timeline.phase = TimelinePhase::Stopped;
+                    timeline.count_in_frames = 0;
                     timeline.recording_slots.clear();
                     timeline.playback_slots.clear();
                     let mut status = self.status.lock().unwrap();
@@ -264,6 +265,7 @@ impl Audio {
         directory: Option<PathBuf>,
         start: Tick,
         armed: bool,
+        count_in: bool,
     ) -> Result<()> {
         let events = self.media_events.clone();
         self.request(move |engine| {
@@ -277,6 +279,7 @@ impl Audio {
                     directory,
                     start,
                     armed,
+                    count_in,
                 },
                 events,
                 engine.master.clone(),

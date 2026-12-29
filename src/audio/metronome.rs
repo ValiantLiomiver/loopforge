@@ -34,6 +34,22 @@ impl Metronome {
         }
     }
 
+    pub fn count_in_frames(&self, clock: SampleClock) -> u64 {
+        if self.enabled {
+            clock.frame_at(Tick(self.beat_ticks))
+        } else {
+            0
+        }
+    }
+
+    pub fn count_in_sample(&self, frame: u64) -> f32 {
+        if self.enabled {
+            self.clicks[0].get(frame as usize).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
     pub fn reposition(&mut self, position: u64, clock: SampleClock) {
         self.last_click = None;
         self.next_beat = clock.tick_at(position).0 / self.beat_ticks;

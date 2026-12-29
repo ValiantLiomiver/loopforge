@@ -170,6 +170,11 @@ impl Window {
                         ("Audio paused", Color32::LIGHT_GRAY)
                     }
                     Activity::Timeline
+                        if audio.timeline.as_ref().is_some_and(|timeline| timeline.count_in_frames > 0) =>
+                    {
+                        ("Count-in", CYAN)
+                    }
+                    Activity::Timeline
                         if audio
                             .timeline
                             .as_ref()

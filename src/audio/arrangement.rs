@@ -43,6 +43,7 @@ pub struct TimelineStatus {
     pub sample_rate: u32,
     pub frame: u64,
     pub rendered_frame: u64,
+    pub count_in_frames: u64,
     pub tick: Tick,
     pub recording_slots: Vec<SlotId>,
     pub playback_slots: Vec<SlotId>,
@@ -65,6 +66,7 @@ struct StreamSignals {
     overrun: AtomicBool,
     underrun: AtomicBool,
     output_frame: AtomicU64,
+    count_in_frames: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -177,6 +179,7 @@ pub(super) struct TimelineRequest {
     pub directory: Option<PathBuf>,
     pub start: Tick,
     pub armed: bool,
+    pub count_in: bool,
 }
 
 impl Arrangement {
@@ -192,6 +195,7 @@ impl Arrangement {
             directory,
             start,
             armed,
+            count_in,
         } = request;
         project.validate()?;
         let sample_rate = settings.sample_rate.unwrap_or(project.sample_rate);
@@ -232,7 +236,10 @@ impl Arrangement {
                 entry.insert(Arc::new(audio));
             }
         }
-        let scheduler = Scheduler::new(&project, sample_rate, start, armed, &clips)?;
+        let mut scheduler = Scheduler::new(&project, sample_rate, start, armed, &clips)?;
+        if count_in {
+            scheduler.begin_count_in();
+        }
         let max_id = project
             .clips
             .iter()
@@ -241,6 +248,7 @@ impl Arrangement {
             .unwrap_or(0);
         let signals = Arc::new(StreamSignals {
             master,
+            count_in_frames: AtomicU64::new(scheduler.count_in_remaining()),
             ..Default::default()
         });
         signals
@@ -354,6 +362,7 @@ impl Arrangement {
             sample_rate: self.sample_rate,
             frame: 0,
             rendered_frame: 0,
+            count_in_frames: 0,
             tick: Tick(0),
             recording_slots: Vec::new(),
             playback_slots: Vec::new(),
@@ -364,17 +373,20 @@ impl Arrangement {
 
     pub fn update_status(&self, status: &mut TimelineStatus) {
         status.phase = self.phase;
+        status.count_in_frames = self.signals.count_in_frames.load(Ordering::Acquire);
         status.frame = self.signals.output_frame.load(Ordering::Acquire);
         status.rendered_frame = self.scheduler.position();
         status.tick = self.scheduler.clock.tick_at(status.frame);
         status.recording_slots.clear();
-        status
-            .recording_slots
-            .extend(self.scheduler.recording_slots());
         status.playback_slots.clear();
-        status
-            .playback_slots
-            .extend(self.scheduler.playback_slots());
+        if status.count_in_frames == 0 {
+            status
+                .recording_slots
+                .extend(self.scheduler.recording_slots());
+            status
+                .playback_slots
+                .extend(self.scheduler.playback_slots());
+        }
     }
 
     pub fn service(&mut self) -> Result<bool> {
@@ -583,6 +595,13 @@ fn build_output<T: SizedSample + FromSample<f32>>(
                 }
                 chunk.commit_all();
                 signals.output_frame.store(last_position, Ordering::Release);
+                let remaining = signals.count_in_frames.load(Ordering::Relaxed);
+                if remaining > 0 {
+                    signals.count_in_frames.store(
+                        remaining.saturating_sub(available as u64),
+                        Ordering::Release,
+                    );
+                }
             }
             stage.end();
             if available < requested

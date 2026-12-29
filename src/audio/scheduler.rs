@@ -63,6 +63,7 @@ pub(super) struct Scheduler {
     captures: Vec<Capture>,
     voices: Vec<Voice>,
     metronome: Metronome,
+    count_in: Range<u64>,
 }
 
 impl Scheduler {
@@ -160,6 +161,7 @@ impl Scheduler {
             captures: Vec::new(),
             voices: Vec::new(),
             metronome: Metronome::new(project.timeline.metronome, project.time_signature, rate),
+            count_in: 0..0,
         };
         scheduler.reposition(position);
         Ok(scheduler)
@@ -185,6 +187,24 @@ impl Scheduler {
                         .map(|source| Voice { placement, source })
                 }),
         );
+    }
+
+    pub fn begin_count_in(&mut self) {
+        let eligible_targets = if self.loop_frames.is_some() {
+            &self.targets[..]
+        } else {
+            &self.targets[self.next_target..]
+        };
+        if eligible_targets
+            .iter()
+            .any(|target| self.armed_tracks.contains(&target.track))
+        {
+            self.count_in = 0..self.metronome.count_in_frames(self.clock);
+        }
+    }
+
+    pub fn count_in_remaining(&self) -> u64 {
+        self.count_in.end - self.count_in.start
     }
 
     pub fn set_metronome(&mut self, enabled: bool) {
@@ -238,11 +258,14 @@ impl Scheduler {
         if self.loop_frames.is_some() {
             u64::MAX
         } else {
-            self.end - self.position
+            self.end - self.position + self.count_in_remaining()
         }
     }
 
     pub fn frame(&mut self, input: f32, completed: &mut Vec<Take>) -> Stereo {
+        if let Some(frame) = self.count_in.next() {
+            return [self.metronome.count_in_sample(frame); 2];
+        }
         if self.finished() {
             return [0.0; 2];
         }
@@ -546,6 +569,69 @@ mod tests {
 mod metronome_tests {
     use super::*;
     use crate::transport::{LoopWindow, TimeSignature};
+
+    #[test]
+    fn one_beat_count_in_holds_the_cursor_and_discards_input_until_beat_zero() {
+        let mut project = Project::default();
+        project.timeline.metronome = true;
+        project.timeline.looping = true;
+        project.timeline.loop_window = Some(LoopWindow {
+            start: Tick(0),
+            end: Tick(960),
+        });
+        let track = TrackId(1);
+        project.tracks[0].armed = true;
+        project
+            .add_slot(track, Tick(0), Tick(960), SlotType::RecordingTarget)
+            .unwrap();
+        let clip_id = ClipId(1);
+        project
+            .add_slot(track, Tick(0), Tick(960), SlotType::PlaybackSlot)
+            .unwrap();
+        project.tracks[0].slots[1].clip_id = Some(clip_id);
+        let clips = HashMap::from([(
+            clip_id,
+            Arc::new(Decoded {
+                mono: vec![0.5; 4000],
+                rate: 8000,
+            }),
+        )]);
+        let mut scheduler = Scheduler::new(&project, 8_000, Tick(0), true, &clips).unwrap();
+        let mut takes = Vec::new();
+        scheduler.begin_count_in();
+        assert_eq!(scheduler.count_in_remaining(), 4000);
+        for frame in 0..4000 {
+            let sound = scheduler.frame(1.0, &mut takes);
+            if frame == 0 {
+                assert_eq!(sound, [0.14; 2]);
+            }
+            if frame >= 192 {
+                assert_eq!(sound, [0.0; 2]);
+            }
+            assert_eq!(scheduler.position(), 0);
+            assert!(scheduler.recording_slots().next().is_none());
+        }
+        assert!(takes.is_empty());
+        assert_eq!(scheduler.count_in_remaining(), 0);
+        let beat_zero = scheduler.frame(0.0, &mut takes)[0];
+        assert!((beat_zero - 0.74).abs() < 1e-6);
+        for _ in 1..4000 {
+            scheduler.frame(0.0, &mut takes);
+        }
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].audio.mono, [0.0; 4000]);
+        assert_eq!(scheduler.position(), 0);
+        assert_eq!(scheduler.count_in_remaining(), 0);
+        assert_eq!(scheduler.frame(0.0, &mut takes), [0.24; 2]);
+
+        let mut playback = Scheduler::new(&project, 8_000, Tick(0), false, &clips).unwrap();
+        playback.begin_count_in();
+        assert_eq!(playback.count_in_remaining(), 0);
+        project.timeline.metronome = false;
+        let mut silent = Scheduler::new(&project, 8_000, Tick(0), true, &clips).unwrap();
+        silent.begin_count_in();
+        assert_eq!(silent.count_in_remaining(), 0);
+    }
 
     #[test]
     fn click_observes_beat_grid_loop_and_live_toggle_without_entering_the_take() {

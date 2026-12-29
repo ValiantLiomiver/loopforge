@@ -275,6 +275,10 @@ impl Session {
     }
 
     pub fn play(&mut self) -> io::Result<()> {
+        self.play_from_cursor(true)
+    }
+
+    fn play_from_cursor(&mut self, count_in: bool) -> io::Result<()> {
         self.sync_timeline();
         if self.timeline_live {
             self.audio.pause_timeline(false).map_err(io::Error::other)?;
@@ -293,6 +297,7 @@ impl Session {
                     directory,
                     self.status().tick,
                     self.scheduled_recording,
+                    count_in,
                 )
                 .map_err(io::Error::other)?;
             self.timeline_live = true;
@@ -351,7 +356,7 @@ impl Session {
         self.preview = PreviewClock::default();
         self.last_update = Instant::now();
         if restart && tick < self.project.end() {
-            self.play()?;
+            self.play_from_cursor(false)?;
         }
         Ok(())
     }
@@ -384,7 +389,7 @@ impl Session {
         self.project.tracks[index].armed = armed;
         if running && !self.timeline_live && self.uses_audio_timeline() {
             self.transport.pause();
-            self.play()?;
+            self.play_from_cursor(false)?;
         }
         Ok(())
     }
@@ -416,7 +421,7 @@ impl Session {
         self.project.timeline.metronome = enabled;
         if enabled && !self.timeline_live && self.transport.state() == PlayState::Playing {
             self.transport.pause();
-            if let Err(error) = self.play() {
+            if let Err(error) = self.play_from_cursor(false) {
                 self.project.timeline.metronome = false;
                 self.transport
                     .play(self.clock(), self.project.end(), self.project.active_loop());
@@ -477,7 +482,7 @@ impl Session {
             self.last_update = Instant::now();
         }
         if restart {
-            self.play()?;
+            self.play_from_cursor(false)?;
         }
         Ok(())
     }

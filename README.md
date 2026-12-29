@@ -34,7 +34,7 @@ Indica la cartella in **Folder** e premi **Recover** per caricare la copia prece
 
 ## Metronomo
 
-Attiva **Click** accanto al BPM e premi **Play**. Il metronomo segue la metrica e il loop e accentua il primo battito della battuta. Funziona anche in un progetto vuoto. Il click passa dal master verso l'uscita audio e la registrazione salva solo il segnale dell'ingresso. Puoi attivarlo e disattivarlo durante la riproduzione.
+Attiva **Click** accanto al BPM e premi **Play**. Il metronomo segue la metrica e il loop e accentua il primo battito della battuta. Funziona anche in un progetto vuoto. Il click passa dal master verso l'uscita audio e la registrazione salva solo il segnale dell'ingresso. Puoi attivarlo e disattivarlo durante la riproduzione. Con **Record armed** e un target registrabile su una traccia armata, **Play** fa sentire un unico click e aspetta un battito prima di avviare la timeline. Nei giri del loop resta il click normale.
 
 ## Registra e ascolta una take
 
