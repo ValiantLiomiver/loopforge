@@ -14,6 +14,13 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let control = match args.as_slice() {
+        [flag, format, mode, path] if flag == "--fx-plugin-worker" => {
+            return loopforge::audio::effects::plugin_host::worker(
+                format,
+                mode,
+                std::path::Path::new(path),
+            );
+        }
         [] => None,
         [flag, port] if flag == "--control" => Some(control::Control::bind(port.parse()?)?),
         [mode, command, address] if mode == "mcp" && command == "connect" => {

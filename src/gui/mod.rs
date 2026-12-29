@@ -1,6 +1,7 @@
 mod arrangement;
 mod audio;
 pub mod brand;
+mod effects;
 mod waveforms;
 
 use crate::control::Call;
@@ -35,6 +36,7 @@ pub struct Window {
     notice: Option<(String, bool)>,
     pending: Option<(FileAction, PathBuf)>,
     track: Option<TrackId>,
+    fx: effects::Editor,
     slot_start: u32,
     slot_bars: u32,
     slot_kind: SlotType,
@@ -71,6 +73,7 @@ impl Window {
             slot_bars: 1,
             slot_kind: SlotType::RecordingTarget,
             editor: arrangement::Editor::new(ctx.clone()),
+            fx: effects::Editor::default(),
             loop_editor: None,
         }
     }
@@ -247,6 +250,23 @@ impl Window {
     }
 
     fn reset_slot_selection(&mut self) {
+        self.fx.track = None;
+        self.fx.native_editor = None;
+        if self
+            .session
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.effects.effects)
+            .any(|slot| {
+                matches!(
+                    slot.effect,
+                    loopforge::audio::effects::Effect::Plugin { .. }
+                )
+            })
+        {
+            self.fx.start_scan();
+        }
         self.track = self.session.project.tracks.first().map(|track| track.id);
         self.slot_start = 1;
         self.slot_bars = 1;
@@ -420,6 +440,8 @@ impl Window {
 
 impl eframe::App for Window {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.fx.update_scan(ctx);
+        self.update_native_editor(ctx);
         self.session.advance();
         while let Some(call) = self
             .remote
@@ -483,6 +505,7 @@ impl eframe::App for Window {
             ui.separator();
             self.arrangement(ui);
             self.confirm_file_action(ui);
+            self.effects_window(ui.ctx());
         });
     }
 }

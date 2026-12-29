@@ -47,7 +47,7 @@ In **Audio devices and takes**, il controllo **Master** regola l'uscita della ti
 
 Su macOS consenti l'accesso al microfono quando richiesto. Su Linux il backend CPAL predefinito richiede le librerie di sviluppo ALSA per la compilazione.
 
-La registrazione manuale acquisisce un canale per volta in WAV PCM float a 32 bit. L'ascolto riproduce una take per volta, adatta il sample rate a quello dell'uscita e invia il segnale mono ai canali del dispositivo. L'anteprima carica al massimo 32 milioni di campioni mono, circa 11 minuti a 48 kHz. L'ascolto manuale con **Play take** opera separatamente dal transport, dai controlli mixer e dagli slot.
+La registrazione manuale acquisisce un canale per volta in WAV PCM float a 32 bit. L'ascolto riproduce una take per volta e adatta il sample rate a quello dell'uscita. L'anteprima carica al massimo 32 milioni di campioni complessivi, circa 11 minuti per un file mono a 48 kHz. L'ascolto manuale con **Play take** opera separatamente dal transport, dai controlli mixer e dagli slot.
 
 ## Registra e riproduci dalla timeline
 
@@ -61,6 +61,36 @@ Le tracce armate possono registrare in contemporanea dal canale d'ingresso selez
 La pausa conserva il cursore e un'eventuale take in corso. Stop, seek e cambi di BPM o loop scartano le take parziali e conservano quelle completate. Un seek dentro un target salta quel target per il passaggio corrente. Un seek dentro uno slot playback prosegue dall'offset corrispondente. Senza target attivi o clip assegnati, il transport resta un'anteprima silenziosa.
 
 Imposta **Loop start** e **Loop end** in formato battuta.battito.tick e premi **Set loop**. Puoi scrivere solo il numero della battuta. Per ripetere le battute 2–4 usa `2` come inizio e `5` come fine esclusiva. **Loop** commuta la ripetizione conservando questi valori nel progetto. Con il loop attivo, **Play** parte dall'inizio della finestra se la testina è fuori. Per essere registrato, un target deve rientrare per intero nella finestra. I clip che la attraversano riprendono dall'offset corrispondente al punto di ingresso.
+
+## Effetti per traccia
+
+1. Premi **FX** nella testata della traccia, poi **+ Add Effect**. Cerca per nome e usa i filtri di categoria e formato. **Rescan plugins** aggiorna il catalogo.
+2. Fai clic sul nome di un effetto per aprirne i controlli. Trascina la maniglia per cambiare l’ordine oppure usa le frecce. Ogni effetto e l’intera catena hanno il proprio bypass.
+3. Usa **Copy chain** e **Paste chain** tra tracce. Il menu **Factory presets** contiene dieci catene originali. Nel campo dei file indica un percorso JSON e usa **Export chain**, **Export selected effect** o **Import preset**. L’esportazione crea un file nuovo. **Save** salva la configurazione delle tracce nel progetto.
+4. Per un plugin usa i parametri generici o **Open plugin editor**. Il pulsante apre l’editor VST3 o l’editor CLAP compatibile con il sistema. **Apply and close** acquisisce lo stato e i parametri dell’editor. Per un editor CLAP incorporato, chiudi la sua finestra per applicare le modifiche.
+
+Gli insert vengono elaborati in ordine dopo la somma delle clip della singola traccia, prima di gain, pan, mute e solo. I WAV registrati dagli slot contengono il segnale di ingresso. Le clip mono vengono riprodotte su entrambi i canali della traccia e i WAV stereo conservano i due canali. **Play take** resta un’anteprima del materiale sorgente. Le modifiche entrano nel prossimo blocco da renderizzare. Le catene native usano un crossfade di 10 ms. Quando la catena contiene plugin esterni, il passaggio sfuma in 5 ms al segnale diretto e in 5 ms alla catena aggiornata, così il motore elabora una sola catena alla volta. I plugin invariati conservano l’istanza quando si riordinano o si modificano altri insert. I parametri dei plugin vengono inviati al blocco successivo. Il buffer di uscita già in coda aggiunge la normale latenza di ascolto. La sostituzione di una catena inizializza i nuovi processori e può interrompere le code lunghe di riverbero o delay.
+
+### Plugin esterni
+
+Il catalogo cerca nelle directory standard CLAP e VST3 dell’utente e del sistema. Per aggiungere directory CLAP usa `CLAP_PATH`. La scansione e ogni istanza esterna usano processi ausiliari. Il percorso salvato nel progetto serve a identificare il bundle. Il caricamento usa il catalogo installato e l’identificativo del plugin. Un effetto che manca, non si inizializza o supera la scadenza di rendering lascia passare il segnale e mostra un errore. Dopo una scansione puoi usare **Reload plugins** durante la riproduzione.
+
+Il callback CPAL legge esclusivamente dalla coda già esistente. Il worker che prepara l’audio scambia blocchi fino a 128 frame con i processi esterni, con un limite per risposta e un budget per riempimento della coda. Il bridge supporta un bus di ingresso e uno di uscita mono o stereo a 32 bit. Sidechain e compensazione automatica della latenza del plugin sono fuori dal supporto corrente. I processi separati isolano i crash del plugin. I plugin installati vengono eseguiti con i permessi del processo utente.
+
+[Clack](https://github.com/prokopyl/clack) e [clap-sys](https://github.com/prokopyl/clap-sys) sono disponibili sotto MIT o Apache-2.0. [vst3-host](https://github.com/HelgeSverre/rust-vst3-host) usa MIT e i [binding Rust VST3](https://github.com/coupler-rs/vst3-rs) sono disponibili sotto MIT o Apache-2.0. I pacchetti sono compatibili con GPL-3.0-or-later e Loopforge non distribuisce plugin esterni. Le licenze applicabili ai componenti distribuiti restano incluse nei rispettivi sorgenti.
+
+Nel lockfile, `com-scrape-types`, `core-foundation`, `crossbeam-queue`, `winapi` e i relativi pacchetti GNU per Windows dichiarano MIT o Apache-2.0. I binding `objc2-cloud-kit`, `objc2-core-data`, `objc2-core-image`, `objc2-core-text` e `objc2-core-video` dichiarano Zlib, Apache-2.0 o MIT. `xcb` dichiara MIT. Su Linux il backend VST3 richiede XCB per le finestre native.
+
+### Test degli effetti
+
+Esegui `cargo check` e `cargo test -- --test-threads=1`. Il test del processo CLAP usa una fixture originale con gli [header CLAP](https://github.com/free-audio/clap) disponibili localmente. Su macOS:
+
+```sh
+cc -dynamiclib -I /path/to/clap/include tests/fixtures/loopforge_gain.c -o /tmp/loopforge_gain.clap
+LOOPFORGE_TEST_CLAP=/tmp/loopforge_gain.clap cargo test --test fx_plugin -- --ignored
+```
+
+Su Linux usa `-shared -fPIC` al posto di `-dynamiclib`.
 
 ## Controllo MCP
 

@@ -408,6 +408,43 @@ impl Session {
         Ok(())
     }
 
+    pub fn set_track_effects(
+        &mut self,
+        id: TrackId,
+        effects: crate::audio::effects::EffectChain,
+    ) -> io::Result<()> {
+        effects
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        self.sync_timeline();
+        let track = self
+            .project
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Track is unavailable"))?;
+        if track.effects != effects {
+            self.audio
+                .set_timeline_effects(id, &effects, Some(&track.effects))
+                .map_err(io::Error::other)?;
+            track.effects = effects;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn reload_track_effects(&self, id: TrackId) -> io::Result<()> {
+        let track = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Track is unavailable"))?;
+        self.audio
+            .set_timeline_effects(id, &track.effects, None)
+            .map_err(io::Error::other)
+    }
+
     pub fn configure_metronome(&mut self, enabled: bool) -> io::Result<()> {
         self.sync_timeline();
         if self.project.timeline.metronome == enabled {

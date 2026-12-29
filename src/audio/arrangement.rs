@@ -2,6 +2,7 @@ use super::{
     ArmChange, AudioSettings, MediaEvents, Result, TimelineEvent,
     device::{Direction, INIT_TIMEOUT, pcm},
     dsp::{Master, OutputStage, Stereo, StreamFault, Watchdog},
+    effects::{BLOCK, PluginChanges},
     playback,
     record::write_take,
     scheduler::{Scheduler, Take},
@@ -47,6 +48,7 @@ pub struct TimelineStatus {
     pub tick: Tick,
     pub recording_slots: Vec<SlotId>,
     pub playback_slots: Vec<SlotId>,
+    pub effect_errors: Vec<(TrackId, String)>,
 }
 
 pub(crate) struct CompletedTake {
@@ -244,7 +246,7 @@ impl Arrangement {
                     .ok_or("Save the project in a folder before starting scheduled audio")?;
                 let path = project::media_path(directory, &clip.path, false)?;
                 let audio = playback::decode(&path)?;
-                samples += audio.mono.len();
+                samples += audio.mono.len() + audio.right.as_ref().map_or(0, Vec::len);
                 if samples > 32_000_000 {
                     return Err(
                         "The arrangement exceeds the preloaded playback buffer budget".into(),
@@ -383,6 +385,26 @@ impl Arrangement {
         self.signals.enabled.store(!pause, Ordering::Release);
     }
 
+    pub fn queue_effects(
+        &mut self,
+        track: TrackId,
+        rate: u32,
+        chain: super::effects::PreparedChain,
+    ) -> Result<()> {
+        if rate != self.sample_rate {
+            return Err("The timeline sample rate changed".into());
+        }
+        self.scheduler.queue_effects(track, chain)
+    }
+
+    pub fn update_plugin_parameters(
+        &mut self,
+        track: TrackId,
+        changes: PluginChanges,
+    ) -> Result<()> {
+        self.scheduler.update_plugin_parameters(track, changes)
+    }
+
     pub fn set_metronome(&mut self, enabled: bool) {
         self.scheduler.set_metronome(enabled);
     }
@@ -405,6 +427,7 @@ impl Arrangement {
             tick: Tick(0),
             recording_slots: Vec::new(),
             playback_slots: Vec::new(),
+            effect_errors: Vec::new(),
         };
         self.update_status(&mut status);
         status
@@ -418,6 +441,19 @@ impl Arrangement {
         status.tick = self.scheduler.clock.tick_at(status.frame);
         status.recording_slots.clear();
         status.playback_slots.clear();
+        let errors = self.scheduler.effect_errors();
+        if !status
+            .effect_errors
+            .iter()
+            .map(|(track, message)| (*track, message.as_str()))
+            .eq(errors)
+        {
+            status.effect_errors = self
+                .scheduler
+                .effect_errors()
+                .map(|(track, error)| (track, error.to_owned()))
+                .collect();
+        }
         if status.count_in_frames == 0 {
             status
                 .recording_slots
@@ -509,11 +545,24 @@ impl Arrangement {
                 return Err("The scheduled media writer fell behind".into());
             }
         }
+        let queued = self.capacity - self.feed.slots();
         let count = self
             .lead
-            .saturating_sub(self.capacity - self.feed.slots())
+            .saturating_sub(queued)
             .min(self.scheduler.remaining_frames().min(usize::MAX as u64) as usize);
-        render_block(&mut self.feed, &mut self.scheduler, count);
+        let render_budget = if self.output_started {
+            // Reserve time for the device callback and the next worker wakeup.
+            let queued_ms = queued as u64 * 1000 / u64::from(self.sample_rate);
+            queued_ms.saturating_sub(20).min(45)
+        } else {
+            250
+        };
+        render_block(
+            &mut self.feed,
+            &mut self.scheduler,
+            count,
+            Instant::now() + Duration::from_millis(render_budget),
+        );
         if self.scheduler.finished() && !self.scheduler.has_pending_capture() {
             self.signals.end.store(true, Ordering::Release);
         }
@@ -528,17 +577,27 @@ impl Arrangement {
     }
 }
 
-fn render_block(feed: &mut Producer<OutputFrame>, scheduler: &mut Scheduler, count: usize) {
-    let chunk = feed
-        .write_chunk_uninit(count)
-        .expect("reserved output buffer space");
-    chunk.fill_from_iter((0..count).map(|_| {
-        let samples = scheduler.render();
-        OutputFrame {
-            samples,
-            next_frame: scheduler.position(),
-        }
-    }));
+fn render_block(
+    feed: &mut Producer<OutputFrame>,
+    scheduler: &mut Scheduler,
+    count: usize,
+    deadline: Instant,
+) {
+    let mut buffer = [([0.; 2], 0); BLOCK];
+    let mut remaining = count;
+    while remaining > 0 {
+        scheduler.apply_pending_effects();
+        let size = remaining.min(BLOCK);
+        let batch = &mut buffer[..size];
+        scheduler.render_block(batch, deadline);
+        feed.write_chunk_uninit(size)
+            .expect("reserved output buffer space")
+            .fill_from_iter(batch.iter().map(|&(samples, next_frame)| OutputFrame {
+                samples,
+                next_frame,
+            }));
+        remaining -= size;
+    }
 }
 
 fn build_input<T: SizedSample>(
@@ -724,7 +783,7 @@ mod tests {
         let mut frame = 0;
         while !scheduler.finished() {
             let count = 19.min(scheduler.remaining_frames() as usize);
-            render_block(&mut output, &mut scheduler, count);
+            render_block(&mut output, &mut scheduler, count, Instant::now());
             let block = device.read_chunk(count).unwrap();
             let (left, right) = block.as_slices();
             for packet in left.iter().chain(right) {
@@ -763,6 +822,7 @@ mod tests {
                 track: TrackId(1),
                 duration: Tick(1),
                 audio: Arc::new(playback::Decoded {
+                    right: None,
                     mono: samples.clone(),
                     rate: 8_000,
                 }),

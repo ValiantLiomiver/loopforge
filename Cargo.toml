@@ -2,8 +2,11 @@
 name = "loopforge"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [dependencies]
+clack-host = "0.2"
+clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "gui", "params", "raw-window-handle_06", "state", "thread-check"] }
 cpal = "0.18"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu", "wayland", "x11"] }
 hound = "3.5"
@@ -13,3 +16,4 @@ serde_json = "1"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm"] }
 tiny_http = "0.12"
 ureq = { version = "3", default-features = false }
+vst3-host = { version = "0.13", default-features = false }

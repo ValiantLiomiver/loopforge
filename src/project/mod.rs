@@ -270,6 +270,7 @@ impl Project {
             if !(-60.0..=12.0).contains(&track.gain_db) || !(-1.0..=1.0).contains(&track.pan) {
                 return Err("Track gain or pan is out of range");
             }
+            track.effects.validate()?;
             for slot in &track.slots {
                 if slot.id.0 == 0 || !slot_ids.insert(slot.id) || slot.track_id != track.id {
                     return Err("Invalid slot ID or parent track");

@@ -309,6 +309,9 @@ mod tests {
         let directory = temp.0.clone();
         let mut project = Project::default();
         project.add_track().unwrap();
+        let mut effects = crate::audio::effects::preset::factory_preset("Vocal Presence").unwrap();
+        effects.effects[1].bypassed = true;
+        project.tracks[0].effects = effects;
         for (track_id, start, kind) in [
             (TrackId(1), 0, SlotType::RecordingTarget),
             (TrackId(1), 3_840, SlotType::PlaybackSlot),

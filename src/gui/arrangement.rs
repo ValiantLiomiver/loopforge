@@ -272,7 +272,10 @@ impl Window {
                         for track in &mut self.session.project.tracks {
                             ui.push_id(track.id.0, |ui| {
                                 ui.allocate_ui(vec2(TRACK_PANEL, ROW), |ui| {
-                                    let (changed, armed) = track_controls(ui, track);
+                                    let (changed, armed, fx) = track_controls(ui, track);
+                                    if fx {
+                                        self.fx.open(track.id);
+                                    }
                                     self.session.dirty |= changed;
                                     if let Some(armed) = armed {
                                         arm_change = Some((track.id, armed));
@@ -717,7 +720,7 @@ fn paint_waveform(
         x += step;
     }
 }
-fn track_controls(ui: &mut egui::Ui, track: &mut Track) -> (bool, Option<bool>) {
+fn track_controls(ui: &mut egui::Ui, track: &mut Track) -> (bool, Option<bool>, bool) {
     let mut changed = false;
     ui.horizontal(|ui| {
         let (marker, _) = ui.allocate_exact_size(vec2(5.0, 23.0), Sense::hover());
@@ -758,12 +761,16 @@ fn track_controls(ui: &mut egui::Ui, track: &mut Track) -> (bool, Option<bool>) 
             .changed();
     });
     let mut armed = track.armed;
+    let mut fx = false;
     ui.horizontal(|ui| {
         changed |= ui.toggle_value(&mut track.muted, "Mute").changed();
         changed |= ui.toggle_value(&mut track.solo, "Solo").changed();
         ui.toggle_value(&mut armed, "Arm");
+        fx = ui
+            .button(format!("FX ({})", track.effects.effects.len()))
+            .clicked();
     });
-    (changed, (armed != track.armed).then_some(armed))
+    (changed, (armed != track.armed).then_some(armed), fx)
 }
 
 #[cfg(test)]

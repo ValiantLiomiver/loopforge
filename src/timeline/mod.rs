@@ -81,6 +81,8 @@ pub struct Track {
     pub muted: bool,
     pub solo: bool,
     pub armed: bool,
+    #[serde(default)]
+    pub effects: crate::audio::effects::EffectChain,
     pub slots: Vec<RecordingSlot>,
 }
 
@@ -101,7 +103,22 @@ impl Track {
             muted: false,
             solo: false,
             armed: false,
+            effects: crate::audio::effects::EffectChain::default(),
             slots: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_track_data_defaults_to_an_empty_effect_chain() {
+        let mut value = serde_json::to_value(Track::new(TrackId(1), "Audio 1".into())).unwrap();
+        value.as_object_mut().unwrap().remove("effects");
+        let track: Track = serde_json::from_value(value).unwrap();
+        assert!(track.effects.effects.is_empty());
+        assert!(!track.effects.bypassed);
     }
 }

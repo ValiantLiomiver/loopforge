@@ -1,6 +1,7 @@
 mod arrangement;
 mod device;
 mod dsp;
+pub mod effects;
 mod metronome;
 mod playback;
 mod record;
@@ -290,6 +291,39 @@ impl Audio {
             engine.active = Active::Timeline(Box::new(arrangement));
             engine.set_activity(Activity::Timeline);
             engine.status.lock().unwrap().timeline = Some(timeline);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_timeline_effects(
+        &self,
+        track: TrackId,
+        chain: &effects::EffectChain,
+        previous: Option<&effects::EffectChain>,
+    ) -> Result<()> {
+        let Some(timeline) = self.status().timeline else {
+            return Ok(());
+        };
+        if timeline.phase == TimelinePhase::Stopped {
+            return Ok(());
+        }
+        if let Some(changes) = previous.and_then(|previous| chain.plugin_changes_from(previous)) {
+            if changes.is_empty() {
+                return Ok(());
+            }
+            return self.request(move |engine| {
+                if let Active::Timeline(arrangement) = &mut engine.active {
+                    arrangement.update_plugin_parameters(track, changes)?;
+                }
+                Ok(())
+            });
+        }
+        let rate = timeline.sample_rate;
+        let prepared = chain.prepare_update(rate, previous)?;
+        self.request(move |engine| {
+            if let Active::Timeline(arrangement) = &mut engine.active {
+                arrangement.queue_effects(track, rate, prepared)?;
+            }
             Ok(())
         })
     }
