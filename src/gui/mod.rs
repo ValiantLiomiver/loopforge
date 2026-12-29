@@ -129,6 +129,14 @@ impl Window {
             {
                 self.notice = Some((error.to_string(), true));
             }
+            let mut metronome = self.session.project.timeline.metronome;
+            if ui.toggle_value(&mut metronome, "Click")
+                .on_hover_text("Metronome on the playback output")
+                .changed()
+            {
+                self.notice = self.session.configure_metronome(metronome).err()
+                    .map(|error| (error.to_string(), true));
+            }
             let meter = self.session.project.time_signature;
             ui.monospace(format!("{}/{}", meter.beats_per_bar, meter.beat_unit))
                 .on_hover_text("Time signature");

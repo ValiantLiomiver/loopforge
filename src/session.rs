@@ -19,6 +19,7 @@ pub struct Session {
     pub audio: Audio,
     transport: Transport,
     timeline_live: bool,
+    timeline_uses_media: bool,
     pub scheduled_recording: bool,
     pub last_take_error: Option<String>,
     preview: PreviewClock,
@@ -45,6 +46,7 @@ impl Default for Session {
             audio: Audio::default(),
             transport: Transport::default(),
             timeline_live: false,
+            timeline_uses_media: false,
             scheduled_recording: false,
             last_take_error: None,
             preview: PreviewClock::default(),
@@ -173,7 +175,7 @@ impl Session {
         Ok(())
     }
 
-    pub fn uses_audio_timeline(&self) -> bool {
+    fn has_scheduled_media(&self) -> bool {
         self.project.tracks.iter().any(|track| {
             track.slots.iter().any(|slot| {
                 (matches!(
@@ -185,6 +187,14 @@ impl Session {
                         && slot.kind == SlotType::RecordingTarget)
             })
         })
+    }
+
+    pub fn needs_audio_project(&self) -> bool {
+        self.timeline_uses_media || self.has_scheduled_media()
+    }
+
+    fn uses_audio_timeline(&self) -> bool {
+        self.project.timeline.metronome || self.has_scheduled_media()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -216,6 +226,7 @@ impl Session {
             // A stopped snapshot is published after the media writer has drained.
             self.collect_takes();
             self.timeline_live = false;
+            self.timeline_uses_media = false;
             self.transport.stop();
             self.transport
                 .seek(self.clock(), timeline.tick, self.project.end());
@@ -268,9 +279,14 @@ impl Session {
         if self.timeline_live {
             self.audio.pause_timeline(false).map_err(io::Error::other)?;
         } else if self.transport.state() != PlayState::Playing && self.uses_audio_timeline() {
-            let directory = self.saved_directory.clone().ok_or_else(|| {
-                io::Error::other("Save the project in a folder before starting scheduled audio")
-            })?;
+            let uses_media = self.has_scheduled_media();
+            let directory = if uses_media {
+                Some(self.saved_directory.clone().ok_or_else(|| {
+                    io::Error::other("Save the project in a folder before starting scheduled audio")
+                })?)
+            } else {
+                None
+            };
             self.audio
                 .start_timeline(
                     self.project.clone(),
@@ -280,6 +296,7 @@ impl Session {
                 )
                 .map_err(io::Error::other)?;
             self.timeline_live = true;
+            self.timeline_uses_media = uses_media;
             self.last_take_error = None;
         }
         self.last_update = Instant::now();
@@ -308,6 +325,7 @@ impl Session {
         if self.timeline_live || self.scheduler_status().is_some() {
             self.audio.stop_timeline().map_err(io::Error::other)?;
             self.timeline_live = false;
+            self.timeline_uses_media = false;
         }
         self.collect_takes();
         Ok(())
@@ -382,6 +400,31 @@ impl Session {
             self.dirty |= self.project.metadata.name != name;
             self.project.metadata.name = name;
         }
+        Ok(())
+    }
+
+    pub fn configure_metronome(&mut self, enabled: bool) -> io::Result<()> {
+        self.sync_timeline();
+        if self.project.timeline.metronome == enabled {
+            return Ok(());
+        }
+        if self.timeline_live {
+            self.audio
+                .set_timeline_metronome(enabled)
+                .map_err(io::Error::other)?;
+        }
+        self.project.timeline.metronome = enabled;
+        if enabled && !self.timeline_live && self.transport.state() == PlayState::Playing {
+            self.transport.pause();
+            if let Err(error) = self.play() {
+                self.project.timeline.metronome = false;
+                self.transport
+                    .play(self.clock(), self.project.end(), self.project.active_loop());
+                self.last_update = Instant::now();
+                return Err(error);
+            }
+        }
+        self.dirty = true;
         Ok(())
     }
 

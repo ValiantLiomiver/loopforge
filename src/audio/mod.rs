@@ -1,6 +1,7 @@
 mod arrangement;
 mod device;
 mod dsp;
+mod metronome;
 mod playback;
 mod record;
 mod scheduler;
@@ -260,7 +261,7 @@ impl Audio {
     pub(crate) fn start_timeline(
         &self,
         project: Project,
-        directory: PathBuf,
+        directory: Option<PathBuf>,
         start: Tick,
         armed: bool,
     ) -> Result<()> {
@@ -284,6 +285,15 @@ impl Audio {
             engine.active = Active::Timeline(Box::new(arrangement));
             engine.set_activity(Activity::Timeline);
             engine.status.lock().unwrap().timeline = Some(timeline);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_timeline_metronome(&self, enabled: bool) -> Result<()> {
+        self.request(move |engine| {
+            if let Active::Timeline(arrangement) = &mut engine.active {
+                arrangement.set_metronome(enabled);
+            }
             Ok(())
         })
     }

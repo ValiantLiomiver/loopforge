@@ -32,6 +32,10 @@ Indica la cartella in **Folder** e premi **Recover** per caricare la copia prece
 - **Delete** rimuove lo slot dalla timeline e conserva il clip e il file WAV. Spostamenti e copie mantengono il riferimento al clip. Ferma il transport audio programmato prima di modificare gli slot.
 - La forma d'onda dei clip viene letta dal WAV in background. Un clic sul righello sposta la testina, **Follow** segue la riproduzione e **Zoom** regola la scala orizzontale. **Loop** ripete la finestra impostata con **Loop start**, **Loop end** e **Set loop**.
 
+## Metronomo
+
+Attiva **Click** accanto al BPM e premi **Play**. Il metronomo segue la metrica e il loop e accentua il primo battito della battuta. Funziona anche in un progetto vuoto. Il click passa dal master verso l'uscita audio e la registrazione salva solo il segnale dell'ingresso. Puoi attivarlo e disattivarlo durante la riproduzione.
+
 ## Registra e ascolta una take
 
 1. Premi **Save** per creare la cartella del progetto. Le registrazioni vengono scritte in `media/`.
@@ -86,6 +90,7 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `project_status` | Stato del progetto, tracce, slot, BPM, metrica, sample rate e posizione del transport |
 | `project_configure` | Nome del progetto, BPM e attivazione del loop |
 | `loop_configure` | Lettura e modifica dell'inizio e della fine esclusiva del loop in tick |
+| `metronome_configure` | Lettura e modifica del click del transport |
 | `project_open` / `project_save` | Apertura e salvataggio di una cartella progetto |
 | `project_check` / `project_recover` | Verifica dei due manifest e dei percorsi media, caricamento della copia precedente |
 | `transport` | Play, pause, stop e seek in tick |
@@ -113,6 +118,8 @@ Per posizioni precise, `slot_add` accetta `start_tick` e `duration_ticks` al pos
 | `slot_delete` | `{"slot_id":3}` |
 
 In `slot_move` e `slot_duplicate`, ometti `track_id` per usare la traccia di origine. Se ometti anche `start_tick` in `slot_duplicate`, la copia parte alla fine dell'originale.
+
+Per attivare il click via MCP, chiama `metronome_configure` con `{"enabled":true}`. Ometti l'argomento per leggere lo stato.
 
 Per impostare una finestra di loop via MCP, chiama `loop_configure` con `{"start_tick":3840,"end_tick":15360,"enabled":true}`. In 4/4 corrisponde alle battute 2–4. Chiama lo stesso tool senza argomenti per leggere la finestra corrente. Dopo una take, riabilita la traccia con `track_update` e `{"track_id":1,"armed":true}`.
 

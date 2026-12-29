@@ -194,6 +194,11 @@ fn http_and_stdio_bridge_control_the_same_session() {
         call(54, "project_save", json!({"folder":"Test.loopforge"})),
         call(55, "project_open", json!({"folder":"Test.loopforge"})),
         call(56, "loop_configure", json!({})),
+        call(57, "metronome_configure", json!({})),
+        call(58, "metronome_configure", json!({"enabled": true})),
+        call(59, "project_save", json!({"folder":"Test.loopforge"})),
+        call(60, "project_open", json!({"folder":"Test.loopforge"})),
+        call(61, "metronome_configure", json!({})),
     ];
     let mut input = String::new();
     for message in messages {
@@ -211,10 +216,10 @@ fn http_and_stdio_bridge_control_the_same_session() {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    assert_eq!(results.len(), 56);
+    assert_eq!(results.len(), 61);
     let result = |id: usize| &results[id - 1]["result"];
     assert_eq!(result(1)["protocolVersion"], VERSION);
-    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 25);
+    assert_eq!(result(2)["tools"].as_array().unwrap().len(), 26);
     assert_eq!(result(8)["structuredContent"]["state"], "playing");
     assert_eq!(result(9)["structuredContent"]["state"], "paused");
     assert_eq!(result(10)["structuredContent"]["bar"], 2);
@@ -286,6 +291,9 @@ fn http_and_stdio_bridge_control_the_same_session() {
         result(56)["structuredContent"],
         json!({"start_tick":960,"end_tick":3840,"enabled":true})
     );
+    assert_eq!(result(57)["structuredContent"]["enabled"], false);
+    assert_eq!(result(58)["structuredContent"]["enabled"], true);
+    assert_eq!(result(61)["structuredContent"]["enabled"], true);
     assert_eq!(session.project.master_gain_db, -9.0);
     assert_eq!(session.project.metadata.name, "MCP take");
     assert_eq!(session.project.tracks[1].name, "Mic");

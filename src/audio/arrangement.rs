@@ -174,7 +174,7 @@ pub(super) struct Arrangement {
 
 pub(super) struct TimelineRequest {
     pub project: Project,
-    pub directory: PathBuf,
+    pub directory: Option<PathBuf>,
     pub start: Tick,
     pub armed: bool,
 }
@@ -218,7 +218,10 @@ impl Arrangement {
                     .iter()
                     .find(|clip| clip.id == id)
                     .ok_or("Playback slot references a missing clip")?;
-                let path = project::media_path(&directory, &clip.path, false)?;
+                let directory = directory
+                    .as_deref()
+                    .ok_or("Save the project in a folder before starting scheduled audio")?;
+                let path = project::media_path(directory, &clip.path, false)?;
                 let audio = playback::decode(&path)?;
                 samples += audio.mono.len();
                 if samples > 32_000_000 {
@@ -257,6 +260,8 @@ impl Arrangement {
             scheduler.end_frame()
         )?;
         let (input_stream, input, writer) = if scheduler.needs_input() {
+            let directory =
+                directory.ok_or("Save the project in a folder before starting scheduled audio")?;
             project::media_path(
                 &directory,
                 std::path::Path::new("media/.scheduled-take"),
@@ -329,6 +334,10 @@ impl Arrangement {
             self.output_watch = Watchdog::new(self.signals.master.output_frames());
         }
         self.signals.enabled.store(!pause, Ordering::Release);
+    }
+
+    pub fn set_metronome(&mut self, enabled: bool) {
+        self.scheduler.set_metronome(enabled);
     }
 
     pub fn set_track_arm(&mut self, track: TrackId, armed: bool) -> ArmChange {

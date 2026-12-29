@@ -1,4 +1,4 @@
-use super::{Result, dsp::Stereo, playback::Decoded};
+use super::{Result, dsp::Stereo, metronome::Metronome, playback::Decoded};
 use crate::{
     project::Project,
     timeline::{ClipId, SlotId, SlotType, TrackId},
@@ -62,6 +62,7 @@ pub(super) struct Scheduler {
     next_placement: usize,
     captures: Vec<Capture>,
     voices: Vec<Voice>,
+    metronome: Metronome,
 }
 
 impl Scheduler {
@@ -158,6 +159,7 @@ impl Scheduler {
             next_placement: 0,
             captures: Vec::new(),
             voices: Vec::new(),
+            metronome: Metronome::new(project.timeline.metronome, project.time_signature, rate),
         };
         scheduler.reposition(position);
         Ok(scheduler)
@@ -165,6 +167,7 @@ impl Scheduler {
 
     fn reposition(&mut self, position: u64) {
         self.position = position;
+        self.metronome.reposition(position, self.clock);
         self.next_target = self.targets.partition_point(|slot| slot.start < position);
         self.next_placement = self
             .placements
@@ -182,6 +185,11 @@ impl Scheduler {
                         .map(|source| Voice { placement, source })
                 }),
         );
+    }
+
+    pub fn set_metronome(&mut self, enabled: bool) {
+        self.metronome
+            .set_enabled(enabled, self.position, self.clock);
     }
 
     pub fn has_target(&self, track: TrackId) -> bool {
@@ -280,7 +288,7 @@ impl Scheduler {
                 .samples
                 .push(if input.is_finite() { input } else { 0.0 });
         }
-        let mut output = [0.0; 2];
+        let mut output = [self.metronome.sample(self.position, self.clock); 2];
         for voice in &self.voices {
             let slot = &self.placements[voice.placement];
             let phase = (self.position - slot.start) * u64::from(voice.source.rate);
@@ -531,5 +539,61 @@ mod tests {
         assert_eq!(takes.len(), 1);
         assert_eq!(takes[0].slot, second);
         assert_eq!(takes[0].audio.mono, [0.5; 100]);
+    }
+}
+
+#[cfg(test)]
+mod metronome_tests {
+    use super::*;
+    use crate::transport::{LoopWindow, TimeSignature};
+
+    #[test]
+    fn click_observes_beat_grid_loop_and_live_toggle_without_entering_the_take() {
+        let mut project = Project::default();
+        project.bpm = 137;
+        project.time_signature = TimeSignature {
+            beats_per_bar: 3,
+            beat_unit: 8,
+        };
+        project.timeline.metronome = true;
+        project.timeline.looping = true;
+        project.timeline.loop_window = Some(LoopWindow {
+            start: Tick(480),
+            end: Tick(1920),
+        });
+        let track = TrackId(1);
+        project.tracks[0].armed = true;
+        project
+            .add_slot(track, Tick(480), Tick(480), SlotType::RecordingTarget)
+            .unwrap();
+        let mut scheduler =
+            Scheduler::new(&project, 8_000, Tick(0), true, &HashMap::new()).unwrap();
+        let clock = scheduler.clock;
+        let mut takes = Vec::new();
+        let start = clock.frame_at(Tick(480));
+        let end = clock.frame_at(Tick(1920));
+        let output: Vec<_> = (start..end)
+            .map(|_| scheduler.frame(0.0, &mut takes)[0])
+            .collect();
+        assert_eq!(output[0], 0.14);
+        assert_eq!(output[(clock.frame_at(Tick(960)) - start) as usize], 0.14);
+        assert_eq!(output[(clock.frame_at(Tick(1440)) - start) as usize], 0.24);
+        assert_eq!(
+            output[(clock.frame_at(Tick(1440)) - start - 1) as usize],
+            0.0
+        );
+        assert_eq!(takes.len(), 1);
+        assert_eq!(
+            takes[0].audio.mono.len() as u64,
+            clock.frame_at(Tick(960)) - start
+        );
+        assert!(takes[0].audio.mono.iter().all(|sample| *sample == 0.0));
+
+        assert_eq!(scheduler.position(), start);
+        assert_eq!(scheduler.frame(0.0, &mut takes), [0.14; 2]);
+        scheduler.set_metronome(false);
+        assert_eq!(scheduler.frame(0.0, &mut takes), [0.0; 2]);
+        scheduler.set_metronome(true);
+        assert_eq!(scheduler.frame(0.0, &mut takes), [0.0; 2]);
     }
 }

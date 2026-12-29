@@ -137,6 +137,12 @@ struct LoopConfigure {
     enabled: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetronomeConfigure {
+    enabled: Option<bool>,
+}
+
 pub(super) fn tools() -> Value {
     let folder = json!({"type":"string","description":"Single project folder name inside the server's project root"});
     let flag = json!({"type":"boolean"});
@@ -202,6 +208,12 @@ pub(super) fn tools() -> Value {
             "loop_configure",
             "Set an inclusive loop start and exclusive loop end in ticks. Supply both boundaries, or omit both to read the current range or change only enabled.",
             json!({"start_tick":tick,"end_tick":positive,"enabled":flag}),
+            &[][..]
+        ),
+        tool(
+            "metronome_configure",
+            "Enable the transport click, or omit enabled to read the current setting.",
+            json!({"enabled":flag}),
             &[][..]
         ),
         tool(
@@ -338,7 +350,7 @@ pub fn execute(
         "project_configure" => {
             let config: Configure = args(arguments)?;
             if (config.bpm.is_some() || config.looping.is_some())
-                && (session.uses_audio_timeline() || !session.can_edit_slots())
+                && session.needs_audio_project()
                 && session.is_playing()
             {
                 require_audio_project(session, root)?;
@@ -389,9 +401,7 @@ pub fn execute(
                 _ => return Err("Supply both start_tick and end_tick".into()),
             };
             if window.is_some() || input.enabled.is_some() {
-                if (session.uses_audio_timeline() || !session.can_edit_slots())
-                    && session.is_playing()
-                {
+                if session.needs_audio_project() && session.is_playing() {
                     require_audio_project(session, root)?;
                 }
                 session
@@ -403,10 +413,25 @@ pub fn execute(
                 json!({"start_tick":window.start,"end_tick":window.end,"enabled":session.project.timeline.looping}),
             )
         }
+        "metronome_configure" => {
+            let input: MetronomeConfigure = args(arguments)?;
+            if let Some(enabled) = input.enabled {
+                if enabled
+                    && session.is_playing()
+                    && session.can_edit_slots()
+                    && session.needs_audio_project()
+                {
+                    require_audio_project(session, root)?;
+                }
+                session
+                    .configure_metronome(enabled)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(json!({"enabled":session.project.timeline.metronome}))
+        }
         "transport" => {
             let input: Transport = args(arguments)?;
-            if matches!(input.action, Action::Play | Action::Seek)
-                && (session.uses_audio_timeline() || !session.can_edit_slots())
+            if matches!(input.action, Action::Play | Action::Seek) && session.needs_audio_project()
             {
                 require_audio_project(session, root)?;
             }

@@ -26,6 +26,8 @@ pub struct Metadata {
 pub struct TimelineSettings {
     pub bars: u32,
     pub looping: bool,
+    #[serde(default)]
+    pub metronome: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_window: Option<LoopWindow>,
 }
@@ -60,6 +62,7 @@ impl Default for Project {
             timeline: TimelineSettings {
                 bars: 16,
                 looping: false,
+                metronome: false,
                 loop_window: None,
             },
             tracks: vec![Track::new(TrackId(1), "Audio 1".into())],
