@@ -118,7 +118,27 @@ impl Project {
         duration: Tick,
         kind: SlotType,
     ) -> Result<SlotId, &'static str> {
-        self.insert_slot(track_id, start, duration, kind, None)
+        self.insert_slot(track_id, start, duration, kind, None, false)
+    }
+
+    pub(crate) fn place_take(
+        &mut self,
+        clip: crate::timeline::ClipId,
+        track: TrackId,
+        start: Tick,
+        duration: Tick,
+    ) -> Result<SlotId, &'static str> {
+        if !self.clips.iter().any(|take| take.id == clip) {
+            return Err("Take does not exist");
+        }
+        self.insert_slot(
+            track,
+            start,
+            duration,
+            SlotType::PlaybackSlot,
+            Some(clip),
+            true,
+        )
     }
 
     fn insert_slot(
@@ -128,6 +148,7 @@ impl Project {
         duration: Tick,
         kind: SlotType,
         clip_id: Option<crate::timeline::ClipId>,
+        pinned_take: bool,
     ) -> Result<SlotId, &'static str> {
         self.validate_span(start, duration)?;
         let track = self.track_index(track_id)?;
@@ -142,6 +163,7 @@ impl Project {
             duration,
             kind,
             clip_id,
+            pinned_take,
             recording_state: RecordingState::Idle,
             playback_state: PlaybackState::Idle,
         });
@@ -221,6 +243,7 @@ impl Project {
             source.duration,
             source.kind,
             source.clip_id,
+            source.pinned_take,
         )
     }
 

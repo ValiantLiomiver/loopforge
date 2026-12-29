@@ -11,7 +11,7 @@ use loopforge::{
     audio::Waveform,
     project::Project,
     session::TransportStatus,
-    timeline::{RecordingSlot, SlotId, SlotType, Track, TrackId},
+    timeline::{ClipId, RecordingSlot, SlotId, SlotType, Track, TrackId},
     transport::{TICKS_PER_QUARTER, Tick},
 };
 
@@ -28,8 +28,16 @@ struct Drag {
     grab_x: f32,
 }
 
+struct CopiedTake {
+    clip: ClipId,
+    duration: Option<Tick>,
+    clipboard_text: String,
+}
+
 pub(super) struct Editor {
     selected: Option<SlotId>,
+    copied_take: Option<CopiedTake>,
+    paste_tick: Tick,
     source: Option<(TrackId, Tick)>,
     target_track: Option<TrackId>,
     target_tick: u64,
@@ -45,6 +53,8 @@ impl Editor {
     pub fn new(ctx: egui::Context) -> Self {
         Self {
             selected: None,
+            copied_take: None,
+            paste_tick: Tick(0),
             source: None,
             target_track: None,
             target_tick: 0,
@@ -59,6 +69,8 @@ impl Editor {
 
     pub fn reset(&mut self) {
         self.selected = None;
+        self.copied_take = None;
+        self.paste_tick = Tick(0);
         self.source = None;
         self.target_track = None;
         self.drag = None;
@@ -74,6 +86,9 @@ impl Editor {
             .map(|slot| (slot.track_id, slot.start));
         self.target_track = self.source.map(|(track, _)| track);
         self.target_tick = self.source.map_or(0, |(_, tick)| tick.0);
+        if let Some((_, tick)) = self.source {
+            self.paste_tick = tick;
+        }
     }
 }
 
@@ -84,6 +99,41 @@ enum Edit {
 }
 
 impl Window {
+    pub(super) fn copy_take(&mut self, ctx: &egui::Context, clip: ClipId, duration: Option<Tick>) {
+        if let Some(take) = self
+            .session
+            .project
+            .clips
+            .iter()
+            .find(|take| take.id == clip)
+        {
+            let clipboard_text = format!("Loopforge take #{}", clip.0);
+            ctx.copy_text(clipboard_text.clone());
+            self.editor.copied_take = Some(CopiedTake {
+                clip,
+                duration,
+                clipboard_text,
+            });
+            self.notice = Some((format!("Copied {}", take.name), false));
+        }
+    }
+
+    fn paste_take(&mut self) {
+        let (Some(track), Some(take)) = (self.track, &self.editor.copied_take) else {
+            return;
+        };
+        match self
+            .session
+            .paste_take(take.clip, track, self.editor.paste_tick, take.duration)
+        {
+            Ok(id) => {
+                self.select_slot(Some(id));
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some((error.to_string(), true)),
+        }
+    }
+
     pub(super) fn create_slot(&mut self, track: TrackId, start: Tick) {
         let duration =
             Tick(u64::from(self.slot_bars) * self.session.project.time_signature.bar_ticks());
@@ -417,6 +467,8 @@ impl Window {
         let active = self.session.scheduler_status();
         let mut selection = None;
         let mut edit = None;
+        let mut copy = None;
+        let mut paste_focus = lane.has_focus() || ruler_response.has_focus();
         for (index, track) in project.tracks.iter().enumerate() {
             if y_at(index + 1) < body_painter.clip_rect().top() || y_at(index) > clip.bottom() {
                 continue;
@@ -472,6 +524,14 @@ impl Window {
                         duration: slot.duration,
                         grab_x: origin.x - slot_rect.left(),
                     });
+                }
+                if response.has_focus() && self.editor.drag.is_none() {
+                    paste_focus = true;
+                    if let Some(take) = audio_clip
+                        && ui.input(|input| input.events.contains(&egui::Event::Copy))
+                    {
+                        copy = Some((take.id, slot.duration));
+                    }
                 }
                 if can_edit && response.has_focus() && self.editor.drag.is_none() {
                     if ui.input_mut(|input| {
@@ -580,10 +640,21 @@ impl Window {
             }
         }
 
+        let paste = paste_focus && self.editor.drag.is_none()
+            && self.editor.copied_take.as_ref().is_some_and(|take| ui.input(|input| {
+                input.events.iter().any(|event| matches!(event, egui::Event::Paste(text) if text == &take.clipboard_text))
+            }));
+
         if edit.is_some() || selection.is_some() || ruler_response.clicked() || lane.clicked() {
             ui.ctx().request_repaint();
         }
-        if let Some(edit) = edit {
+        if paste {
+            self.paste_take();
+            if let Some(id) = self.editor.selected {
+                let widget = ui.make_persistent_id(("slot", id.0));
+                ui.memory_mut(|memory| memory.request_focus(widget));
+            }
+        } else if let Some(edit) = edit {
             self.edit_slot(edit);
             if let Some(id) = self.editor.selected {
                 let widget = ui.make_persistent_id(("slot", id.0));
@@ -595,6 +666,8 @@ impl Window {
             && let Some(pointer) = ruler_response.interact_pointer_pos()
         {
             let tick = snapped_tick(pointer.x - rect.left(), bar, meter.bar_ticks(), 1, span.0);
+            ruler_response.request_focus();
+            self.editor.paste_tick = tick;
             if let Err(error) = self.session.seek(tick) {
                 self.notice = Some((error.to_string(), true));
             }
@@ -605,17 +678,22 @@ impl Window {
             let track = project.tracks[row].id;
             self.select_slot(None);
             self.track = Some(track);
+            lane.request_focus();
             self.slot_start = (((pointer.x - rect.left()) / bar).floor() as u32 + 1).min(count);
+            self.editor.paste_tick = snapped_tick(
+                pointer.x - rect.left(),
+                bar,
+                meter.bar_ticks(),
+                if shift { 1 } else { meter.beat_ticks() },
+                span.0,
+            );
             if can_edit && lane.double_clicked() {
-                let tick = snapped_tick(
-                    pointer.x - rect.left(),
-                    bar,
-                    meter.bar_ticks(),
-                    if shift { 1 } else { meter.beat_ticks() },
-                    span.0,
-                );
-                self.create_slot(track, tick);
+                self.create_slot(track, self.editor.paste_tick);
             }
+        }
+
+        if let Some((clip, duration)) = copy {
+            self.copy_take(ui.ctx(), clip, Some(duration));
         }
 
         let playhead = (rect.left() + playhead).clamp(rect.left(), rect.right() - 0.5);
@@ -829,6 +907,79 @@ mod tests {
                 modifiers,
             }]);
         }
+    }
+
+    #[test]
+    fn clipboard_pastes_the_same_take_into_another_track() {
+        let ctx = egui::Context::default();
+        let mut window = Window::new(&ctx, None, super::super::brand::logo().unwrap());
+        let target = window.session.project.add_track().unwrap();
+        let track = TrackId(1);
+        let id = ClipId(1);
+        window
+            .session
+            .project
+            .clips
+            .push(loopforge::timeline::AudioClip {
+                id,
+                track_id: Some(track),
+                name: "Take 1".into(),
+                path: "media/take.wav".into(),
+            });
+        let source = window
+            .session
+            .paste_take(id, track, Tick(0), Some(Tick(3840)))
+            .unwrap();
+        let mut app = UiTest {
+            window,
+            ctx,
+            time: 0.0,
+        };
+        let frame = app.frame(Vec::new());
+        let lane = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == Color32::from_rgb(25, 33, 39)
+                        && shape.rect.height() == ROW =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let point = lane.left_top() + vec2(30., ROW / 2.);
+        app.point(point, true);
+        app.point(point, false);
+        assert_eq!(app.window.editor.selected, Some(source));
+        let copied = app
+            .frame(vec![Event::Copy])
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("copy places a take reference on the clipboard");
+
+        let point = lane.left_top() + vec2(app.window.editor.bar_width + 12., ROW * 1.5);
+        app.point(point, true);
+        app.point(point, false);
+        assert_eq!(app.window.track, Some(target));
+        app.frame(vec![Event::Paste("unrelated clipboard text".into())]);
+        assert!(app.window.session.project.tracks[1].slots.is_empty());
+        app.frame(vec![Event::Paste(copied)]);
+        let slot = &app.window.session.project.tracks[1].slots[0];
+        assert_eq!(
+            (slot.track_id, slot.start, slot.duration),
+            (target, Tick(3840), Tick(3840))
+        );
+        assert_eq!(slot.clip_id, Some(id));
+        assert_eq!(slot.kind, SlotType::PlaybackSlot);
+        assert!(slot.pinned_take);
+        assert_eq!(app.window.session.project.clips.len(), 1);
     }
 
     #[test]

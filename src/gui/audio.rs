@@ -183,11 +183,12 @@ impl Window {
                     self.audio.clip = clips.last().map(|clip| clip.id);
                 }
                 let clip = clips.iter().find(|clip| Some(clip.id) == self.audio.clip);
-                egui::ComboBox::from_id_salt("audio-take")
+                let take_picker = egui::ComboBox::from_id_salt("audio-take")
                     .width(176.0)
                     .truncate()
                     .selected_text(clip.map_or("No recorded takes", |clip| clip.name.as_str()))
                     .show_ui(ui, |ui| {
+                        let mut selected = false;
                         for clip in clips {
                             let track = clip.track_id.and_then(|id| {
                                 self.session
@@ -200,9 +201,20 @@ impl Window {
                                 || clip.name.clone(),
                                 |track| format!("{} · {}", clip.name, track.name),
                             );
-                            ui.selectable_value(&mut self.audio.clip, Some(clip.id), label);
+                            selected |= ui.selectable_value(&mut self.audio.clip, Some(clip.id), label).clicked();
                         }
+                        selected
                     });
+                if take_picker.inner == Some(true) {
+                    take_picker.response.request_focus();
+                }
+                let copy_take = ui.add_enabled(self.audio.clip.is_some(), egui::Button::new("Copy take"));
+                if (copy_take.clicked() || (take_picker.response.has_focus()
+                        && ui.input(|input| input.events.contains(&egui::Event::Copy))))
+                    && let Some(id) = self.audio.clip
+                {
+                    self.copy_take(ui.ctx(), id, None);
+                }
                 if matches!(status.activity, Activity::Playing { .. }) {
                     if ui.button("Stop take").clicked() {
                         self.notice = self

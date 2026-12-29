@@ -55,6 +55,8 @@ pub struct RecordingSlot {
     pub duration: Tick,
     pub kind: SlotType,
     pub clip_id: Option<ClipId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned_take: bool,
     #[serde(skip)]
     pub recording_state: RecordingState,
     #[serde(skip)]

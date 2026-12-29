@@ -5,7 +5,9 @@ use crate::{
     },
     project::{self, Project},
     timeline::{AudioClip, ClipId, SlotId, SlotType, TrackId},
-    transport::{LoopWindow, PlayState, PreviewClock, SampleClock, Tick, Transport},
+    transport::{
+        LoopWindow, PlayState, PreviewClock, SampleClock, TICKS_PER_QUARTER, Tick, Transport,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -140,6 +142,48 @@ impl Session {
         Ok(id)
     }
 
+    pub fn paste_take(
+        &mut self,
+        clip: ClipId,
+        track: TrackId,
+        start: Tick,
+        duration: Option<Tick>,
+    ) -> io::Result<SlotId> {
+        self.check_slot_edit().map_err(io::Error::other)?;
+        let duration = match duration {
+            Some(duration) => duration,
+            None => {
+                let take = self
+                    .project
+                    .clips
+                    .iter()
+                    .find(|take| take.id == clip)
+                    .ok_or_else(|| io::Error::other("Take does not exist"))?;
+                let directory = self
+                    .saved_directory
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Open a saved audio project first"))?;
+                let path = project::media_path(directory, &take.path, false)?;
+                let wav = hound::WavReader::open(path).map_err(io::Error::other)?;
+                let rate = u128::from(wav.spec().sample_rate);
+                if rate == 0 || wav.duration() == 0 {
+                    return Err(io::Error::other("The take has no valid audio duration"));
+                }
+                let ticks = (u128::from(wav.duration())
+                    * u128::from(self.project.bpm)
+                    * u128::from(TICKS_PER_QUARTER))
+                .div_ceil(rate * 60);
+                Tick(u64::try_from(ticks).map_err(io::Error::other)?)
+            }
+        };
+        let slot = self
+            .project
+            .place_take(clip, track, start, duration)
+            .map_err(io::Error::other)?;
+        self.dirty = true;
+        Ok(slot)
+    }
+
     pub fn move_slot(
         &mut self,
         id: SlotId,
@@ -264,7 +308,9 @@ impl Session {
         {
             for slot in &mut track.slots {
                 if slot.id == source
-                    || (slot.kind == SlotType::PlaybackSlot && slot.duration == duration)
+                    || (slot.kind == SlotType::PlaybackSlot
+                        && !slot.pinned_take
+                        && slot.duration == duration)
                 {
                     slot.clip_id = Some(clip.id);
                 }
@@ -733,5 +779,79 @@ mod tests {
         assert_eq!(session.project.tracks[1].slots[0].clip_id, None);
         assert!(session.dirty);
         session.project.validate().unwrap();
+    }
+    #[test]
+    fn pasted_manual_take_uses_wav_length_and_survives_scheduled_recording() {
+        let root = std::env::temp_dir().join(format!(
+            "loopforge-paste-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        let mut session = Session::default();
+        session.project.bpm = 120;
+        session.saved_directory = Some(root.clone());
+        let path = PathBuf::from("media/manual.wav");
+        let mut writer = hound::WavWriter::create(
+            root.join(&path),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..24_001 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let track = session.project.add_track().unwrap();
+        let id = ClipId(1);
+        session.project.clips.push(AudioClip {
+            id,
+            track_id: Some(TrackId(1)),
+            name: "Manual".into(),
+            path,
+        });
+        let pasted = session.paste_take(id, track, Tick(0), None).unwrap();
+        let duration = Tick(961);
+        assert_eq!(session.project.slot(pasted).unwrap().duration, duration);
+        let target = session
+            .add_slot(track, Tick(1920), duration, SlotType::RecordingTarget)
+            .unwrap();
+        let follower = session
+            .add_slot(track, Tick(3840), duration, SlotType::PlaybackSlot)
+            .unwrap();
+        session.apply_take(
+            target,
+            duration,
+            AudioClip {
+                id: ClipId(2),
+                track_id: Some(track),
+                name: "Scheduled".into(),
+                path: "media/next.wav".into(),
+            },
+        );
+        assert_eq!(session.project.slot(pasted).unwrap().clip_id, Some(id));
+        assert_eq!(
+            session.project.slot(follower).unwrap().clip_id,
+            Some(ClipId(2))
+        );
+        project::save(&root, &session.project).unwrap();
+        let restored = project::load(&root).unwrap();
+        assert_eq!(restored.slot(pasted), session.project.slot(pasted));
+        assert_eq!(restored.clips[0].track_id, Some(TrackId(1)));
     }
 }
