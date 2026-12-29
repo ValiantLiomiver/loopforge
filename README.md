@@ -34,12 +34,12 @@ Indica la cartella in **Folder** e premi **Recover** per caricare la copia prece
 
 ## Metronomo
 
-Attiva **Click** accanto al BPM e premi **Play**. Il metronomo segue la metrica e il loop e accentua il primo battito della battuta. Funziona anche in un progetto vuoto. Il click passa dal master verso l'uscita audio e la registrazione salva solo il segnale dell'ingresso. Puoi attivarlo e disattivarlo durante la riproduzione. Con **Record armed** e un target registrabile su una traccia armata, **Play** fa sentire un unico click e aspetta un battito prima di avviare la timeline. Nei giri del loop resta il click normale.
+Attiva **Click** accanto al BPM e premi **Play**. Il metronomo segue la metrica e il loop e accentua il primo battito della battuta. Funziona anche in un progetto vuoto. Il click passa dal master verso l'uscita audio e la registrazione salva solo il segnale dell'ingresso. Puoi attivarlo e disattivarlo durante la riproduzione. Con **Record armed** e un target registrabile su una traccia armata, **Play** fa sentire una battuta di preconteggio secondo la metrica del progetto e mostra i battiti rimanenti. La registrazione programmata allinea il microfono all’uscita tramite i timestamp audio. Nei giri del loop resta il click normale.
 
 ## Registra e ascolta una take
 
 1. Premi **Save** per creare la cartella del progetto. Le registrazioni vengono scritte in `media/`.
-2. Apri **Audio devices and takes**. Seleziona input e output o mantieni i dispositivi predefiniti. **Input ch** sceglie il canale da registrare, numerato da 1. **Rate** e **Buffer** sostituiscono i valori del dispositivo quando abilitati. Premi **Apply** per applicare le impostazioni.
+2. Apri **Audio devices and takes**. Seleziona input e output o mantieni i dispositivi predefiniti. **Input ch** sceglie il canale da registrare, numerato da 1. **Rate** e **Buffer** sostituiscono i valori del dispositivo quando abilitati. Se un click registrato dal microfono cade dopo la griglia, imposta **Recording offset** allo scarto misurato in millisecondi per anticipare le prossime take. Premi **Apply** per applicare le impostazioni.
 3. Scegli una traccia dal selettore sopra la timeline e premi **Record take** in **Audio devices and takes**. Premi **Stop recording take** per finalizzare la take e aggiungerla ai clip del progetto. Salva il progetto per conservare il riferimento alla take alla prossima apertura.
 4. Seleziona la take in **Audio devices and takes** e premi **Play take**. **Stop take** interrompe l'ascolto.
 
@@ -101,7 +101,7 @@ Il bridge copia i messaggi JSON-RPC tra stdio e l'endpoint Loopforge. Il server 
 | `slot_delete` | Rimozione dello slot dalla timeline |
 | `audio_devices` / `audio_status` | Elenco dispositivi, ID, configurazione, attività ed errori dello stream |
 | `audio_master` / `audio_diagnostics` | Gain master, picco, frame elaborati, clipping, problemi di coda ed errori del backend |
-| `audio_configure` | Imposta input, output, sample rate, frame per buffer e canale di acquisizione |
+| `audio_configure` | Imposta input, output, sample rate, frame per buffer, canale di acquisizione e compensazione delle take programmate (`recording_offset_ms`) |
 | `audio_record_start` / `audio_record_stop` | Inizia una take su `track_id` e finalizza il WAV, restituendo `clip_id` |
 | `audio_play` / `audio_stop` | Ascolta e interrompe una take fuori dal transport |
 | `scheduler_configure` | Attiva o disattiva la registrazione programmata a transport fermo |

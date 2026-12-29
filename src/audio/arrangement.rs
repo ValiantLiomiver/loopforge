@@ -3,7 +3,7 @@ use super::{
     device::{Direction, INIT_TIMEOUT, pcm},
     dsp::{Master, OutputStage, Stereo, StreamFault, Watchdog},
     playback,
-    record::{capture, write_take},
+    record::write_take,
     scheduler::{Scheduler, Take},
 };
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     transport::Tick,
 };
 use cpal::{
-    FromSample, SizedSample,
+    FromSample, Sample, SizedSample,
     traits::{DeviceTrait, StreamTrait},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -22,11 +22,11 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::JoinHandle,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -67,6 +67,22 @@ struct StreamSignals {
     underrun: AtomicBool,
     output_frame: AtomicU64,
     count_in_frames: AtomicU64,
+    playback_origin: AtomicI64,
+    input_clock_offset: AtomicI64,
+    output_clock_offset: AtomicI64,
+}
+
+#[derive(Clone, Copy)]
+struct InputFrame {
+    device_frame: i64,
+    sample: f32,
+}
+
+const NO_PLAYBACK_ORIGIN: i64 = i64::MIN;
+
+fn device_frame(nanos: u128, offset: i64, rate: u32) -> i64 {
+    let relative = nanos as i128 + i128::from(offset);
+    ((relative * i128::from(rate) + 500_000_000).div_euclid(1_000_000_000)) as i64
 }
 
 #[derive(Debug)]
@@ -159,7 +175,7 @@ impl Drop for MediaWriter {
 pub(super) struct Arrangement {
     _input: Option<cpal::Stream>,
     output: cpal::Stream,
-    input: Option<Consumer<f32>>,
+    input: Option<Consumer<InputFrame>>,
     feed: Producer<OutputFrame>,
     signals: Arc<StreamSignals>,
     scheduler: Scheduler,
@@ -170,6 +186,7 @@ pub(super) struct Arrangement {
     lead: usize,
     capacity: usize,
     output_started: bool,
+    recording_offset_frames: i64,
     input_watch: Watchdog,
     output_watch: Watchdog,
 }
@@ -249,6 +266,7 @@ impl Arrangement {
         let signals = Arc::new(StreamSignals {
             master,
             count_in_frames: AtomicU64::new(scheduler.count_in_remaining()),
+            playback_origin: AtomicI64::new(NO_PLAYBACK_ORIGIN),
             ..Default::default()
         });
         signals
@@ -303,6 +321,21 @@ impl Arrangement {
         };
         signals.enabled.store(true, Ordering::Release);
         if let Some(stream) = &input_stream {
+            // CoreAudio uses the same host clock for both streams. Other backends may use
+            // stream-local origins, so translate them to one monotonic reference.
+            if !cfg!(target_os = "macos") {
+                let reference = Instant::now();
+                let offset = |stream: &cpal::Stream| {
+                    let stream_now = stream.now().as_nanos() as i64;
+                    reference.elapsed().as_nanos() as i64 - stream_now
+                };
+                signals
+                    .input_clock_offset
+                    .store(offset(stream), Ordering::Relaxed);
+                signals
+                    .output_clock_offset
+                    .store(offset(&output), Ordering::Relaxed);
+            }
             stream.play()?;
         }
         let mut arrangement = Self {
@@ -321,6 +354,9 @@ impl Arrangement {
             lead,
             capacity,
             output_started: false,
+            recording_offset_frames: (i64::from(settings.recording_offset_ms)
+                * i64::from(sample_rate))
+                / 1000,
         };
         arrangement.service()?;
         Ok(arrangement)
@@ -337,6 +373,9 @@ impl Arrangement {
         }
         self.phase = phase;
         if !pause {
+            self.signals
+                .playback_origin
+                .store(NO_PLAYBACK_ORIGIN, Ordering::Release);
             self.input_watch =
                 Watchdog::new(self.signals.master.input_frames.load(Ordering::Relaxed));
             self.output_watch = Watchdog::new(self.signals.master.output_frames());
@@ -410,7 +449,7 @@ impl Arrangement {
         {
             return Err("A scheduled take could not be saved".into());
         }
-        if flag(&self.signals.drained) {
+        if flag(&self.signals.drained) && !self.scheduler.has_pending_capture() {
             return Ok(true);
         }
         if self.phase == TimelinePhase::Paused {
@@ -418,7 +457,7 @@ impl Arrangement {
         }
 
         if self.input.is_some()
-            && !self.scheduler.finished()
+            && (!self.scheduler.finished() || self.scheduler.has_pending_capture())
             && self
                 .input_watch
                 .stalled(self.signals.master.input_frames.load(Ordering::Relaxed))
@@ -426,59 +465,56 @@ impl Arrangement {
             return Err("Scheduled input stopped delivering frames".into());
         }
         if self.output_started
+            && !flag(&self.signals.drained)
             && self
                 .output_watch
                 .stalled(self.signals.master.output_frames())
         {
             return Err("Scheduled output stopped consuming frames".into());
         }
-        let desired = self
+        let origin = self.signals.playback_origin.load(Ordering::Acquire);
+        if origin != NO_PLAYBACK_ORIGIN
+            && let Some(input) = &mut self.input
+        {
+            let count = input.slots();
+            let chunk = input.read_chunk(count).expect("reserved input samples");
+            let (first, second) = chunk.as_slices();
+            let mut used = 0;
+            for packet in first.iter().chain(second) {
+                let frame = packet.device_frame - origin - self.recording_offset_frames;
+                if frame >= self.scheduler.rendered_frames as i64 && !self.scheduler.finished() {
+                    break;
+                }
+                if frame >= 0 {
+                    self.scheduler
+                        .capture(frame as u64, packet.sample, &mut self.completed);
+                }
+                used += 1;
+            }
+            chunk.commit(used);
+        }
+        if let Some(writer) = &mut self.writer {
+            if !self.completed.is_empty() {
+                writer.events.lock().unwrap().extend(
+                    self.completed
+                        .iter()
+                        .map(|take| TimelineEvent::Disarmed(take.track)),
+                );
+            }
+            let mut on_time = true;
+            for take in self.completed.drain(..) {
+                on_time &= writer.queue(take)?;
+            }
+            if !on_time {
+                return Err("The scheduled media writer fell behind".into());
+            }
+        }
+        let count = self
             .lead
             .saturating_sub(self.capacity - self.feed.slots())
             .min(self.scheduler.remaining_frames().min(usize::MAX as u64) as usize);
-        let count = self
-            .input
-            .as_ref()
-            .map_or(desired, |input| desired.min(input.slots()));
-        if count > 0 {
-            if let Some(input) = &mut self.input {
-                let chunk = input.read_chunk(count).expect("reserved input samples");
-                let (first, second) = chunk.as_slices();
-                render_block(
-                    &mut self.feed,
-                    &mut self.scheduler,
-                    &mut self.completed,
-                    first.iter().chain(second).copied(),
-                    count,
-                );
-                chunk.commit_all();
-            } else {
-                render_block(
-                    &mut self.feed,
-                    &mut self.scheduler,
-                    &mut self.completed,
-                    std::iter::repeat_n(0.0, count),
-                    count,
-                );
-            }
-            if let Some(writer) = &mut self.writer {
-                let mut on_time = true;
-                if !self.completed.is_empty() {
-                    writer.events.lock().unwrap().extend(
-                        self.completed
-                            .iter()
-                            .map(|take| TimelineEvent::Disarmed(take.track)),
-                    );
-                }
-                for take in self.completed.drain(..) {
-                    on_time &= writer.queue(take)?;
-                }
-                if !on_time {
-                    return Err("The scheduled media writer fell behind".into());
-                }
-            }
-        }
-        if self.scheduler.finished() {
+        render_block(&mut self.feed, &mut self.scheduler, count);
+        if self.scheduler.finished() && !self.scheduler.has_pending_capture() {
             self.signals.end.store(true, Ordering::Release);
         }
         if !self.output_started
@@ -492,18 +528,12 @@ impl Arrangement {
     }
 }
 
-fn render_block(
-    feed: &mut Producer<OutputFrame>,
-    scheduler: &mut Scheduler,
-    completed: &mut Vec<Take>,
-    input: impl Iterator<Item = f32>,
-    count: usize,
-) {
+fn render_block(feed: &mut Producer<OutputFrame>, scheduler: &mut Scheduler, count: usize) {
     let chunk = feed
         .write_chunk_uninit(count)
         .expect("reserved output buffer space");
-    chunk.fill_from_iter(input.map(|input| {
-        let samples = scheduler.frame(input, completed);
+    chunk.fill_from_iter((0..count).map(|_| {
+        let samples = scheduler.render();
         OutputFrame {
             samples,
             next_frame: scheduler.position(),
@@ -515,7 +545,7 @@ fn build_input<T: SizedSample>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channel: u16,
-    mut source: Producer<f32>,
+    mut source: Producer<InputFrame>,
     signals: Arc<StreamSignals>,
 ) -> Result<cpal::Stream>
 where
@@ -529,18 +559,36 @@ where
     let errors = signals.clone();
     Ok(device.build_input_stream(
         config,
-        move |data: &[T], _| {
+        move |data: &[T], info| {
             if !signals.enabled.load(Ordering::Acquire) || signals.end.load(Ordering::Acquire) {
                 return;
             }
-            capture(
-                data,
-                channels,
-                channel,
-                &mut source,
-                &signals.overrun,
-                &signals.master,
+            let frames = data.len() / channels;
+            let available = source.slots().min(frames);
+            let start = device_frame(
+                info.timestamp().capture.as_nanos(),
+                signals.input_clock_offset.load(Ordering::Relaxed),
+                config.sample_rate,
             );
+            source
+                .write_chunk_uninit(available)
+                .expect("reserved input samples")
+                .fill_from_iter(data.chunks_exact(channels).take(available).enumerate().map(
+                    |(index, frame)| InputFrame {
+                        device_frame: start + index as i64,
+                        sample: f32::from_sample(frame[channel]),
+                    },
+                ));
+            signals
+                .master
+                .input_frames
+                .fetch_add(available as u64, Ordering::Relaxed);
+            if available < frames && !signals.overrun.swap(true, Ordering::AcqRel) {
+                signals
+                    .master
+                    .input_overruns
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         },
         move |error| errors.input_failed.report(error.kind(), &errors.master),
         INIT_TIMEOUT,
@@ -558,6 +606,7 @@ fn build_output<T: SizedSample + FromSample<f32>>(
     let rate = u64::from(config.sample_rate);
     let errors = signals.clone();
     let mut end_at = None;
+    let mut submitted = 0i64;
     let mut stage = OutputStage::new(signals.master.clone(), config.sample_rate);
     Ok(device.build_output_stream(
         config,
@@ -575,6 +624,15 @@ fn build_output<T: SizedSample + FromSample<f32>>(
             let available = sink.slots().min(requested);
             stage.begin();
             if available > 0 {
+                if signals.playback_origin.load(Ordering::Relaxed) == NO_PLAYBACK_ORIGIN {
+                    let origin = device_frame(
+                        timestamp.playback.as_nanos(),
+                        signals.output_clock_offset.load(Ordering::Relaxed),
+                        config.sample_rate,
+                    ) - submitted;
+                    signals.playback_origin.store(origin, Ordering::Release);
+                }
+                submitted += available as i64;
                 let chunk = sink.read_chunk(available).expect("reserved output samples");
                 let (first, second) = chunk.as_slices();
                 let mut last_position = 0;
@@ -625,6 +683,34 @@ mod tests {
     use std::{fs, sync::Mutex};
 
     #[test]
+    fn take_uses_the_played_frame_when_input_arrives_after_rendering() {
+        let mut project = Project::default();
+        project.tracks[0].armed = true;
+        let slot = project
+            .add_slot(TrackId(1), Tick(24), Tick(24), SlotType::RecordingTarget)
+            .unwrap();
+        let mut scheduler =
+            Scheduler::new(&project, 8_000, Tick(0), true, &HashMap::new()).unwrap();
+        for _ in 0..400 {
+            scheduler.render();
+        }
+        assert!(scheduler.has_pending_capture());
+        let mut takes = Vec::new();
+        let origin = device_frame(500_000_000, 0, 8_000);
+        for index in 0..200 {
+            let captured = device_frame(500_000_000 + index * 125_000, 0, 8_000);
+            scheduler.capture((captured - origin) as u64, index as f32, &mut takes);
+        }
+        assert!(!scheduler.has_pending_capture());
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].slot, slot);
+        assert_eq!(
+            takes[0].audio.mono,
+            (100..200).map(|index| index as f32).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn batched_output_preserves_frame_order_across_ring_wraparound() {
         let mut project = Project::default();
         project.timeline.bars = 1;
@@ -635,17 +721,10 @@ mod tests {
         let mut scheduler =
             Scheduler::new(&project, 8_000, Tick(0), false, &HashMap::new()).unwrap();
         let (mut output, mut device) = RingBuffer::new(47);
-        let mut takes = Vec::new();
         let mut frame = 0;
         while !scheduler.finished() {
             let count = 19.min(scheduler.remaining_frames() as usize);
-            render_block(
-                &mut output,
-                &mut scheduler,
-                &mut takes,
-                std::iter::repeat_n(0.0, count),
-                count,
-            );
+            render_block(&mut output, &mut scheduler, count);
             let block = device.read_chunk(count).unwrap();
             let (left, right) = block.as_slices();
             for packet in left.iter().chain(right) {

@@ -43,6 +43,7 @@ pub struct AudioSettings {
     pub sample_rate: Option<u32>,
     pub buffer_frames: Option<u32>,
     pub input_channel: u16,
+    pub recording_offset_ms: i32,
 }
 
 impl Default for AudioSettings {
@@ -53,6 +54,7 @@ impl Default for AudioSettings {
             sample_rate: None,
             buffer_frames: None,
             input_channel: 1,
+            recording_offset_ms: 0,
         }
     }
 }
@@ -363,6 +365,9 @@ impl Audio {
                 || settings.input_channel == 0
             {
                 return Err("Invalid audio sample rate, buffer size or input channel".into());
+            }
+            if !(-500..=500).contains(&settings.recording_offset_ms) {
+                return Err("Recording offset must be between -500 and 500 ms".into());
             }
             for (direction, id) in [
                 (Direction::Input, &settings.input_device),

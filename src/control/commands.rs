@@ -252,7 +252,8 @@ pub(super) fn tools() -> Value {
             json!({"input_device":{"type":["string","null"]},"output_device":{"type":["string","null"]},
                 "sample_rate":{"type":["integer","null"],"minimum":8000,"maximum":384000},
                 "buffer_frames":{"type":["integer","null"],"minimum":16,"maximum":8192},
-                "input_channel":{"type":"integer","minimum":1,"maximum":65535}}),
+                "input_channel":{"type":"integer","minimum":1,"maximum":65535},
+                "recording_offset_ms":{"type":"integer","minimum":-500,"maximum":500,"description":"Advances scheduled recordings by this many milliseconds when positive"}}),
             &[][..]
         ),
         tool(

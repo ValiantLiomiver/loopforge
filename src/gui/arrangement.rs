@@ -490,8 +490,7 @@ impl Window {
                     Stroke::new(if selected || active { 2.0 } else { 1.0 }, border),
                     StrokeKind::Inside,
                 );
-                let slot_painter = body_painter.with_clip_rect(slot_rect.shrink(2.0));
-                slot_painter.text(
+                body_painter.with_clip_rect(slot_rect.shrink(2.0)).text(
                     slot_rect.left_top() + vec2(7.0, 6.0),
                     Align2::LEFT_TOP,
                     label,
@@ -512,7 +511,8 @@ impl Window {
                             let ticks =
                                 seconds * f64::from(project.bpm) * TICKS_PER_QUARTER as f64 / 60.0;
                             let width = (ticks * f64::from(bar) / meter.bar_ticks() as f64) as f32;
-                            paint_waveform(&slot_painter, slot_rect, waveform, width, edge);
+                            let waveform_painter = body_painter.with_clip_rect(slot_rect);
+                            paint_waveform(&waveform_painter, slot_rect, waveform, width, edge);
                         }
                         Some(Preview::Failed(error)) => {
                             tip.push_str(&format!("\nWaveform unavailable: {error}"))
@@ -694,7 +694,7 @@ fn paint_waveform(
         Stroke::new(1.0, color.gamma_multiply(0.35)),
     );
     let step = 2.0;
-    let mut x = visible.left();
+    let mut x = plot.left() + ((visible.left() - plot.left()) / step).floor() * step;
     while x < visible.right() {
         let fraction = (x - plot.left()) / peak_width;
         let first = (fraction.floor() as usize).min(waveform.peaks.len());

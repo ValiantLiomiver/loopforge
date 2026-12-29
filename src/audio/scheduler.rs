@@ -38,6 +38,7 @@ struct Voice {
 
 struct Capture {
     target: usize,
+    first_frame: u64,
     samples: Vec<f32>,
 }
 
@@ -63,7 +64,8 @@ pub(super) struct Scheduler {
     captures: Vec<Capture>,
     voices: Vec<Voice>,
     metronome: Metronome,
-    count_in: Range<u64>,
+    count_in: Range<i64>,
+    pub rendered_frames: u64,
 }
 
 impl Scheduler {
@@ -162,6 +164,7 @@ impl Scheduler {
             voices: Vec::new(),
             metronome: Metronome::new(project.timeline.metronome, project.time_signature, rate),
             count_in: 0..0,
+            rendered_frames: 0,
         };
         scheduler.reposition(position);
         Ok(scheduler)
@@ -199,12 +202,23 @@ impl Scheduler {
             .iter()
             .any(|target| self.armed_tracks.contains(&target.track))
         {
-            self.count_in = 0..self.metronome.count_in_frames(self.clock);
+            let end = self
+                .loop_frames
+                .as_ref()
+                .map_or(self.end, |range| range.end);
+            let frames = self
+                .metronome
+                .begin_count_in(self.position, end, self.clock);
+            if frames > 0 {
+                // Give the output stream time to start before the first audible transient.
+                let startup_frames = i64::from(self.rate) / 20;
+                self.count_in = -startup_frames..frames as i64;
+            }
         }
     }
 
     pub fn count_in_remaining(&self) -> u64 {
-        self.count_in.end - self.count_in.start
+        (self.count_in.end - self.count_in.start) as u64
     }
 
     pub fn set_metronome(&mut self, enabled: bool) {
@@ -262,9 +276,22 @@ impl Scheduler {
         }
     }
 
+    #[cfg(test)]
     pub fn frame(&mut self, input: f32, completed: &mut Vec<Take>) -> Stereo {
+        let frame = self.rendered_frames;
+        let output = self.render();
+        self.capture(frame, input, completed);
+        output
+    }
+
+    pub fn render(&mut self) -> Stereo {
+        let frame = self.rendered_frames;
+        self.rendered_frames += 1;
         if let Some(frame) = self.count_in.next() {
-            return [self.metronome.count_in_sample(frame); 2];
+            let click = u64::try_from(frame).map_or(0.0, |frame| {
+                self.metronome.count_in_sample(frame, self.clock)
+            });
+            return [click; 2];
         }
         if self.finished() {
             return [0.0; 2];
@@ -282,6 +309,7 @@ impl Scheduler {
             {
                 self.captures.push(Capture {
                     target: self.next_target,
+                    first_frame: frame,
                     samples: Vec::with_capacity((target.end - target.start) as usize),
                 });
             }
@@ -306,11 +334,6 @@ impl Scheduler {
             }
             self.next_placement += 1;
         }
-        for capture in &mut self.captures {
-            capture
-                .samples
-                .push(if input.is_finite() { input } else { 0.0 });
-        }
         let mut output = [self.metronome.sample(self.position, self.clock); 2];
         for voice in &self.voices {
             let slot = &self.placements[voice.placement];
@@ -322,11 +345,33 @@ impl Scheduler {
         self.position += 1;
         self.voices
             .retain(|voice| self.placements[voice.placement].end > self.position);
+        if let Some(range) = &self.loop_frames
+            && self.position >= range.end
+        {
+            self.reposition(range.start);
+        }
+        output
+    }
+
+    pub fn capture(&mut self, frame: u64, input: f32, completed: &mut Vec<Take>) {
         let targets = &self.targets;
         let placements = &mut self.placements;
         self.captures.retain_mut(|capture| {
             let target = &targets[capture.target];
-            if target.end != self.position {
+            let Some(offset) = frame.checked_sub(capture.first_frame) else {
+                return true;
+            };
+            let length = (target.end - target.start) as usize;
+            let index = (offset as usize).min(length);
+            if index >= capture.samples.len() {
+                capture.samples.resize(index, 0.0);
+                if index < length {
+                    capture
+                        .samples
+                        .push(if input.is_finite() { input } else { 0.0 });
+                }
+            }
+            if capture.samples.len() != length {
                 return true;
             }
             self.armed_tracks.remove(&target.track);
@@ -334,13 +379,23 @@ impl Scheduler {
                 mono: std::mem::take(&mut capture.samples),
                 rate: self.rate,
             });
-            for slot in placements.iter_mut().filter(|slot| {
+            for (placement, slot) in placements.iter_mut().enumerate().filter(|(_, slot)| {
                 slot.id == target.id
                     || (!slot.recording_target
                         && slot.track == target.track
                         && slot.duration == target.duration)
             }) {
                 slot.source = Some(audio.clone());
+                if slot.start < self.position
+                    && self.position < slot.end
+                    && self.voices.iter().all(|voice| voice.placement != placement)
+                {
+                    // Output can already be queued for the start of an adjacent slot.
+                    self.voices.push(Voice {
+                        placement,
+                        source: audio.clone(),
+                    });
+                }
             }
             completed.push(Take {
                 slot: target.id,
@@ -350,12 +405,10 @@ impl Scheduler {
             });
             false
         });
-        if let Some(range) = &self.loop_frames
-            && self.position >= range.end
-        {
-            self.reposition(range.start);
-        }
-        output
+    }
+
+    pub fn has_pending_capture(&self) -> bool {
+        !self.captures.is_empty()
     }
 }
 
@@ -571,7 +624,7 @@ mod metronome_tests {
     use crate::transport::{LoopWindow, TimeSignature};
 
     #[test]
-    fn one_beat_count_in_holds_the_cursor_and_discards_input_until_beat_zero() {
+    fn one_bar_count_in_holds_the_cursor_and_discards_input_until_beat_zero() {
         let mut project = Project::default();
         project.timeline.metronome = true;
         project.timeline.looping = true;
@@ -599,13 +652,16 @@ mod metronome_tests {
         let mut scheduler = Scheduler::new(&project, 8_000, Tick(0), true, &clips).unwrap();
         let mut takes = Vec::new();
         scheduler.begin_count_in();
-        assert_eq!(scheduler.count_in_remaining(), 4000);
-        for frame in 0..4000 {
+        assert_eq!(scheduler.count_in_remaining(), 16400);
+        for frame in 0..16400 {
             let sound = scheduler.frame(1.0, &mut takes);
-            if frame == 0 {
+            if frame == 400 {
+                assert_eq!(sound, [0.24; 2]);
+            }
+            if [4400, 8400, 12400].contains(&frame) {
                 assert_eq!(sound, [0.14; 2]);
             }
-            if frame >= 192 {
+            if frame < 400 || (frame - 400) % 4000 >= 192 {
                 assert_eq!(sound, [0.0; 2]);
             }
             assert_eq!(scheduler.position(), 0);

@@ -129,6 +129,9 @@ impl Window {
                         16..=8192,
                         " frames",
                     );
+                    ui.label("Recording offset");
+                    ui.add(egui::DragValue::new(&mut settings.recording_offset_ms).range(-500..=500).suffix(" ms"))
+                        .on_hover_text("Positive values move new scheduled takes earlier to compensate for device latency");
                     if ui.button("Apply").clicked() {
                         self.notice = Some(match self.session.audio.configure(settings.clone()) {
                             Ok(()) => ("Audio settings applied".into(), false),

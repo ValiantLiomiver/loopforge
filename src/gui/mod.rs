@@ -11,7 +11,7 @@ use loopforge::{
     project::SESSION_FILE,
     session::Session,
     timeline::{SlotType, TrackId},
-    transport::{LoopWindow, Tick, TimeSignature},
+    transport::{LoopWindow, SampleClock, Tick, TimeSignature},
 };
 use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 
@@ -157,6 +157,20 @@ impl Window {
                 self.notice = Some((error.to_string(), true));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(timeline) = &audio.timeline
+                    && timeline.phase == TimelinePhase::Playing
+                    && timeline.count_in_frames > 0
+                    && let Some(clock) = SampleClock::new(
+                        self.session.project.bpm,
+                        timeline.sample_rate,
+                    )
+                {
+                    let beat_frames = clock.frame_at(Tick(meter.beat_ticks()));
+                    let beats = timeline.count_in_frames.div_ceil(beat_frames)
+                        .min(u64::from(meter.beats_per_bar));
+                    ui.label(RichText::new(format!("Count-in  {beats}")).monospace().size(24.0).color(CYAN));
+                    return;
+                }
                 let (label, color) = match audio.activity {
                     Activity::Idle => ("Audio idle", Color32::LIGHT_GRAY),
                     Activity::Recording { .. } => ("Recording take", ORANGE),
@@ -168,11 +182,6 @@ impl Window {
                             .is_some_and(|timeline| timeline.phase == TimelinePhase::Paused) =>
                     {
                         ("Audio paused", Color32::LIGHT_GRAY)
-                    }
-                    Activity::Timeline
-                        if audio.timeline.as_ref().is_some_and(|timeline| timeline.count_in_frames > 0) =>
-                    {
-                        ("Count-in", CYAN)
                     }
                     Activity::Timeline
                         if audio
